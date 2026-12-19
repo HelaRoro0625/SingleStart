@@ -5,14 +5,57 @@
 **单文件可执行**，体积约 300KB，兼容 Win10/Win11。后台托盘常驻，拦截"短时间内的重复启动"。
 
 功能：
-- 拦截重复启动并气泡通知
-- 开机自启
-- 其他软件启动时弹出提醒小窗
-- 视觉引导动画
-- 白名单
-- 多运行模式：1.快速响应（默认，使用轮询方案，将造成持续少量CPU占用）
-              2.低耗能（使用窗口事件检测方案，空闲时CPU占用趋近0%，但提醒的弹出有延迟不创建窗口的进程无法感知）
+- 通知标题/内容可自定义（支持 `{app}` 软件名）
+- 拦截重复启动、拦截到重复启动时气泡通知（两个独立开关，默认全开）
+- 启动时通知、其他程序启动时提醒（可开关）
+- 启动提醒小窗：抗锯齿圆角卡片，弹出时"快速渐显 + 上滑回弹"（点击位置在屏幕顶部时改为下滑）同时播放；同一个软件同时只保留一条提醒（连点、反复点都不会重复弹），不同软件可以同时各显示一条
+- 设置页按"基本 / 拦截 / 提醒 / 白名单 / 高级 / 调试"用分组标题加分割线分成几组
+- 设置页支持触屏：单指上下滑动滚动整页（在空白处或控件上起手都可以），点按、长按删除等原有操
+  作不变；鼠标拖动保持系统默认行为（例如在输入框里拖动选字），不会被当成滑动
+- 视觉引导动画：目标软件窗口显示后，提醒移动到窗口位置并放大到窗口大小覆盖其上（放大过程中图标逐渐居中并放大、文字逐渐淡出），随后渐隐消失；即使提醒已经超时消失，目标窗口之后才出现时也会从原位置补播这段动画（默认关闭，开启"其他软件启动时提醒"后才可选）
+- 深色模式：设置界面与提醒小窗都跟随系统明暗自动切换；提醒小窗为半透明卡片，圆角/描边全部是逐像素 alpha 抗锯齿（不使用系统模糊材质：材质会从圆角外的透明像素透出来，且分层窗口得不到真模糊）
+- 白名单（列表管理，右键或长按删除）、开机自启、进程扫描间隔（20–2000ms）可配置
+- 运行模式（基本）：默认“快速响应”（轮询，兼容性最好）；可切换为“低耗能”（窗口事件检测），空闲时 CPU 占用更低（不创建窗口的进程无法感知）
+- 调试日志：可在设置里开关并选择级别（debug / info / warning / error）；启动时也可用 `/log:debug`（或 `--log=debug`）临时指定级别，此时忽略设置里的日志选项，适合软件无法正常启动时排查
+- 关于窗口：版本、作者信息与相关链接
+- 还原默认设置
+- 托盘图标添加失败不再退出程序：后台异步重试，且不会把「其实已经添加成功」误判成失败（详见文末“托盘图标添加失败”）
 
+## 源码结构
+
+源码按功能拆分在 `src/` 下（编译后仍链接成单个 exe）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `common.h` | 共享常量、数据结构、全局变量与函数声明 |
+| `main.cpp` | 程序入口、消息循环、启动 / 清理 |
+| `globals.cpp` | 全局变量定义 |
+| `util.cpp` | 字符串 / 路径 / 版本信息等工具函数 |
+| `registry.cpp` | 注册表读写、设置加载、开机自启 |
+| `logging.cpp` | 运行日志（级别过滤、文件轮转、命令行覆盖） |
+| `theme.cpp` | 深色模式、配色、自绘辅助、资源图片 |
+| `errors.cpp` | 错误日志与启动错误提示 |
+| `tray.cpp` | 托盘图标 / 气泡 / 托盘窗口 / 鼠标钩子 |
+| `settings_ui.cpp` | 设置窗口、页面排版、白名单列表、保存与还原 |
+| `about.cpp` | 关于窗口 |
+| `reminder.cpp` | 启动提醒覆盖层与动画时钟 |
+| `monitor.cpp` | 进程监控（轮询 / 窗口事件两种运行模式） |
+
+`legacy/SingleStart.cpp` 是拆分前的单文件版本，仅作备份，不参与编译。
+
+## 调试日志
+
+设置页“调试”分组可以开启日志并选择级别（debug / info / warning / error），日志写入程序目录的 `SingleStart.log`（不可写时退回 `%TEMP%`，超过 1 MB 自动轮转为 `.old`）。
+
+软件无法正常启动、进不去设置时，可以用参数临时指定本次运行的级别（忽略设置里的日志选项）：
+
+```bat
+SingleStart.exe /log:debug
+SingleStart.exe /log:warning
+SingleStart.exe --log=error
+```
+
+参数也接受 `info` / `warning` / `error` / `debug`（以及 `warn`、`err` 等简写）；`/log:off` 可临时关闭日志。
 
 ## 构建（可选）
 
@@ -23,7 +66,7 @@
 ```bash
 export PATH="/c/msys64/ucrt64/bin:$PATH"
 windres --codepage=65001 -O coff app.rc -o app_res.o
-g++ -O2 -s -static -municode -mwindows SingleStart.cpp app_res.o -o SingleStart.exe -lcomctl32 -lversion -lcomdlg32 -ldwmapi -luxtheme -lgdiplus -lwinmm -lole32 -lshell32
+g++ -O2 -s -static -municode -mwindows -I src src/*.cpp app_res.o -o SingleStart.exe -lcomctl32 -lversion -lcomdlg32 -ldwmapi -luxtheme -lgdiplus -lwinmm -lole32 -lshell32
 ```
 
 ### 32 位（mingw32，需先安装 `pacman -S mingw-w64-i686-gcc`）
@@ -31,9 +74,36 @@ g++ -O2 -s -static -municode -mwindows SingleStart.cpp app_res.o -o SingleStart.
 ```bash
 export PATH="/c/msys64/mingw32/bin:$PATH"
 windres --codepage=65001 -O coff app.rc -o app_res32.o
-g++ -O2 -s -static -municode -mwindows SingleStart.cpp app_res32.o -o SingleStart-32.exe -lcomctl32 -lversion -lcomdlg32 -ldwmapi -luxtheme -lgdiplus -lwinmm -lole32 -lshell32
+g++ -O2 -s -static -municode -mwindows -I src src/*.cpp app_res32.o -o SingleStart-32.exe -lcomctl32 -lversion -lcomdlg32 -ldwmapi -luxtheme -lgdiplus -lwinmm -lole32 -lshell32
 ```
 
+
+## 托盘图标添加失败（26.12 修复）
+
+现象：部分设备启动时弹出「SingleStart 启动错误 / 启动失败：添加托盘图标失败」，随后程序退出，
+**但托盘里其实已经出现了图标**。
+
+原因是三件事叠在一起：
+
+1. `Shell_NotifyIcon(NIM_ADD)` 返回 `FALSE` 不等于「图标没加上」。实测（Win11 26200）在下列情况它都会
+   返回 `FALSE`（`GetLastError = 0x80004005`），而托盘里那个图标其实在：
+   - 上一次运行异常退出（崩溃 / 任务管理器结束进程 / 断电）后，同 GUID 的旧条目还挂在已销毁的窗口上；
+   - 资源管理器刚重启、或开机自启时任务栏还没恢复完。
+2. 旧版把「`NIM_ADD` 返回 `FALSE`」直接当成失败：`ShowStartupError(...)` + `return 1`，程序自杀。
+3. 旧版的错误提示用的是**托盘气泡**，而气泡必须自己 `NIM_ADD` 一个图标才弹得出来——于是
+   「添加托盘图标失败」的提示旁边恰好又多出一个图标，正好对上看到的现象（那个图标是报错流程
+   临时加的，进程退出后消失）。另外旧版失败后是 `Sleep(200) × 20` 阻塞重试 4 秒，这 4 秒里窗口
+   消息一条都收不到，任务栏如果在这期间就绪也发现不了，重试等于白等。
+
+现在的做法：
+
+- **用 `NIM_SETVERSION` 复核**：它对不存在的图标一定返回 `FALSE`、图标在就返回 `TRUE`，
+  所以 `NIM_ADD` 失败后先复核，真的在就按已添加处理（不退出，也不重复添加出两个图标）。
+- **先清残留再添加**：GUID 与 `hWnd+uID` 两种身份各删一次，失败后再清一次重试，然后才退回无 GUID 方式。
+- **失败不再退出**：改为后台异步重试（`SetTimer`，先 500ms 一次共约 20 秒，再 5 秒一次共约 5 分钟；
+  资源管理器重启收到 `TaskbarCreated` 时重开一轮）。重试期间监控线程照常工作，防重复启动不受影响。
+- **错误提示改用 `MessageBox`**：不再依赖任务栏，也不会在托盘里留下假图标。
+- 日志会记录任务栏是否就绪、两种添加方式的 `GetLastError`、是否清理过残留条目，方便下次定位。
 
 ## 关于
 

@@ -6,14 +6,12 @@
 //  2. 后台进程监控：发现某程序已有实例在运行、且距上次启动 <= 2 秒内再次被启动时，
 //     判定为"连点造成的重复启动"，立即结束新进程并弹托盘气泡通知。
 //  3. 白名单（列表形式，可增删）、explorer.exe、程序自身永不拦截，也不触发启动提醒；
-//     Windows 系统目录（%WINDIR%）下与系统自身相关的程序（cmd、taskmgr、mmc 等）
-//     同样豁免；但自带日常应用（记事本 notepad、计算器 calc、画图 mspaint 等）照常拦截。
+//     系统自带应用（计算器、记事本等）同样在拦截范围内。
 //  4. 通知标题/内容可自定义，支持 {app}（软件名称，取自 exe 版本信息的 FileDescription）。
 //  5. 托盘图标：左键单击打开设置；右键菜单可打开设置 / 退出。
 //  6. 开机自启、启动时通知、其他程序启动时提醒、重复启动拦截开关、进程扫描间隔、白名单等设置保存在 HKCU 注册表。
-//  7. 其他程序启动时提醒：检测到软件启动时，显示无按钮的圆角提醒，随后自动淡出。
-//     默认（作者原版行为，设置里可关）跟随最近点击位置/目标窗口上沿，其余情况固定在屏幕底部中央。
-//     弹出时同时播放"快速渐显 + 上滑回弹"动画，
+//  7. 其他程序启动时提醒：检测到软件启动时，在屏幕上方显示无按钮的圆角提醒，随后自动淡出。
+//     弹出时同时播放"快速渐显 + 上滑回弹"动画（点击位置在屏幕顶部时改为下滑），
 //     整条提醒是自绘的抗锯齿卡片，并跟随系统深浅色。
 //  8. 可选（设置里开关，需先开启"其他软件启动时提醒"，默认关闭）：目标软件窗口真正显示后，
 //     提醒移动到该窗口的位置、放大到窗口大小覆盖其上，然后渐隐消失。
@@ -47,20 +45,7 @@
 #pragma comment(lib, "gdiplus")
 #pragma comment(lib, "uxtheme")
 #endif
-// ---------------------------------------------------------------- Win7 兼容
-// 静态链接的 winpthread（libstdc++ 的线程支持层）引用了 Windows 8 才加入 kernel32 的
-// GetSystemTimePreciseAsFileTime；本程序自身并未调用它，但 PE 导入表在加载时就会解析，
-// 未装该 API 的 Win7 上会在启动前报“无法定位程序输入点”。
-// 这里在程序内提供同签名实现（退回 GetSystemTimeAsFileTime），让链接器把 winpthread 的
-// 引用解析到本地，从而不再从 kernel32 导入该函数。（MinGW 专用；MSVC 构建下无副作用）
-extern "C" {
-void WINAPI SS_GetSystemTimePreciseAsFileTimeCompat(LPFILETIME ft) {
-    GetSystemTimeAsFileTime(ft);
-}
-extern void (WINAPI * __imp_GetSystemTimePreciseAsFileTime)(LPFILETIME);
-}
-void (WINAPI * __imp_GetSystemTimePreciseAsFileTime)(LPFILETIME)
-    = SS_GetSystemTimePreciseAsFileTimeCompat;
+
 // ---------------------------------------------------------------- 常量
 
 static const wchar_t* kMutexName      = L"Local\\SingleStart_SingleInstance";
@@ -121,10 +106,6 @@ static const DWORD kPollIntervalMin = 20;        // 可设置的下限：数值�
 static const DWORD kPollIntervalMax = 2000;      // 可设置的上限：数值越大越省 CPU，但可能漏掉短命存根
 // 间隔必须足够小，才能捕捉"重复启动后自己很快退出的第二实例"
 // （例如 TIM、QQ 自带单实例检测，连点时第二个进程存活不足 150ms，间隔太大时会漏掉）
-// 结束被拦截的新进程前的最短等待（毫秒）：等它走完启动初始化。刚创建的进程若在
-// 初始化完成前（实测约 30ms 内）就被 TerminateProcess，资源管理器会弹出
-// “Windows 无法访问指定设备、路径或文件”的系统错误框；这里留足余量。
-static const DWORD kKillGraceMs = 150;
 
 // 运行模式：轮询（默认，兼容旧版）或窗口事件（实验性，空闲时不占 CPU）。
 // 窗口事件模式依赖系统广播的顶层窗口显示事件，看不到完全不创建窗口的进程。
@@ -164,8 +145,6 @@ static const DWORD kRunModeEvent   = 1;
 #define IDC_RUN_MODE_POLL    121 // 运行模式：轮询（默认）
 #define IDC_RUN_MODE_EVENT   122 // 运行模式：窗口事件（experimental）
 #define IDC_ABOUT_BTN        123 // 设置页最底部：关于
-#define IDC_REMINDER_FOLLOW  124 // 提醒卡片跟随点击位置/窗口上沿（作者原版定位；关闭则固定底部中央）
-#define IDC_BLOCK_REMINDER   125 // 拦截到重复启动时同时弹出软件自己的提醒卡片（与系统气泡通知独立）
 #define IDR_AI_BADGE         200 // 资源：AI_Used.png（app.rc 里以 RCDATA 嵌入）
 // 关于窗口控件
 #define IDC_ABOUT_TEXT       160
@@ -222,8 +201,6 @@ struct Settings {
     bool  blockDup       = true;   // 拦截重复启动（连点只保留第一个窗口，默认开启）
     bool  blockNotify    = true;   // 拦截到重复启动时气泡通知（默认开启）
     bool  coverWindow    = false;  // 目标软件窗口出现后，提醒移动到该窗口并覆盖（默认关闭）
-    bool  reminderFollow = true;   // 提醒卡片跟随点击位置/窗口上沿（默认开启=作者原版行为；关闭则固定底部中央）
-    bool  blockReminder  = true;   // 拦截到重复启动时同时弹出提醒卡片（默认开启）
     DWORD dupWindowMs = kDefaultDupWindowMs; // 重复启动判定时间（毫秒），监控线程每轮读取
     DWORD runMode = kRunModePolling; // 运行模式：0=轮询（默认），1=窗口事件（实验性）
     std::wstring reminderContent;  // 提醒内容模板（默认与通知标题一致）
@@ -824,10 +801,6 @@ static void LoadSettings() {
     g_settings.blockDup          = RegGetDword(L"BlockDup", oldBlock) != 0;
     // 目标窗口覆盖：新功能，默认关闭
     g_settings.coverWindow       = RegGetDword(L"CoverWindow", 0) != 0;
-    // 提醒定位：默认开启=作者原版（跟随点击位置/窗口上沿）；旧版没有该键时按默认 1 处理
-    g_settings.reminderFollow    = RegGetDword(L"ReminderFollowClick", 1) != 0;
-    // 拦截到重复启动时是否同时弹出软件自己的提醒卡片：默认开启
-    g_settings.blockReminder     = RegGetDword(L"BlockReminder", 1) != 0;
     DWORD dw = RegGetDword(L"DupWindowMs", kDefaultDupWindowMs);
     if (dw < kDupWindowMin) dw = kDupWindowMin;
     if (dw > kDupWindowMax) dw = kDupWindowMax;
@@ -1125,8 +1098,6 @@ static void SaveSettings() {
     bool blockNotify    = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_NOTIFY) == BST_CHECKED;
     // 覆盖开关被禁用（没开提醒）时也照读照存，重新开启提醒后不会丢
     bool coverWindow    = IsDlgButtonChecked(g_settingsPage, IDC_COVER_WINDOW) == BST_CHECKED;
-    bool reminderFollow = IsDlgButtonChecked(g_settingsPage, IDC_REMINDER_FOLLOW) == BST_CHECKED;
-    bool blockReminder  = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_REMINDER) == BST_CHECKED;
     // 运行模式：点击时已即时写入 g_settings.runMode（自绘按钮不保存勾选状态）
     DWORD runMode = g_settings.runMode;
     // 重复启动判定时间：读输入框并夹到合法范围（夹取后写回界面，避免显示值与生效值不一致）
@@ -1159,8 +1130,6 @@ static void SaveSettings() {
     g_settings.blockDup          = blockDup;
     g_settings.blockNotify       = blockNotify;
     g_settings.coverWindow       = coverWindow;
-    g_settings.reminderFollow    = reminderFollow;
-    g_settings.blockReminder     = blockReminder;
     g_settings.dupWindowMs       = dupWindow;
     g_settings.runMode           = runMode;
     g_settings.reminderContent   = reminderContent;
@@ -1176,8 +1145,6 @@ static void SaveSettings() {
     RegSetDword(L"BlockDup", blockDup ? 1 : 0);
     RegSetDword(L"BlockNotify", blockNotify ? 1 : 0);
     RegSetDword(L"CoverWindow", coverWindow ? 1 : 0);
-    RegSetDword(L"ReminderFollowClick", reminderFollow ? 1 : 0);
-    RegSetDword(L"BlockReminder", blockReminder ? 1 : 0);
     RegSetDword(L"DupWindowMs", dupWindow);
     RegSetDword(L"RunMode", runMode);
     RegSetString(L"ReminderContent", reminderContent.c_str());
@@ -1206,8 +1173,6 @@ static void RestoreDefaults(HWND hwnd) {
     g_settings.blockDup          = true;   // 拦截重复启动默认开启
     g_settings.blockNotify       = true;   // 拦截到重复启动时气泡通知默认开启
     g_settings.coverWindow       = false;  // 覆盖目标窗口是新功能，默认关闭
-    g_settings.reminderFollow    = true;   // 提醒跟随点击位置：默认开启（作者原版行为）
-    g_settings.blockReminder     = true;   // 拦截时同时弹提醒卡片默认开启
     g_settings.dupWindowMs       = kDefaultDupWindowMs;
     g_settings.runMode           = kRunModePolling; // 运行模式默认轮询
     g_settings.reminderContent   = kDefaultTitle; // 提醒内容有自己的默认值，不跟随通知标题
@@ -1223,8 +1188,6 @@ static void RestoreDefaults(HWND hwnd) {
     RegSetDword(L"BlockDup", 1);
     RegSetDword(L"BlockNotify", 1);
     RegSetDword(L"CoverWindow", 0);
-    RegSetDword(L"ReminderFollowClick", 1);
-    RegSetDword(L"BlockReminder", 1);
     RegSetDword(L"DupWindowMs", kDefaultDupWindowMs);
     RegSetDword(L"RunMode", kRunModePolling);
     RegSetString(L"ReminderContent", kDefaultTitle);
@@ -1245,15 +1208,11 @@ static void RestoreDefaults(HWND hwnd) {
     CheckDlgButton(g_settingsPage, IDC_BLOCK_DUP, BST_CHECKED); // 拦截重复启动默认开启
     CheckDlgButton(g_settingsPage, IDC_BLOCK_NOTIFY, BST_CHECKED); // 拦截到重复启动时气泡通知默认开启
     CheckDlgButton(g_settingsPage, IDC_COVER_WINDOW, BST_UNCHECKED); // 覆盖目标窗口默认关闭
-    CheckDlgButton(g_settingsPage, IDC_REMINDER_FOLLOW, BST_CHECKED); // 提醒跟随点击位置默认开启（原版行为）
-    CheckDlgButton(g_settingsPage, IDC_BLOCK_REMINDER, BST_CHECKED); // 拦截时同时弹提醒卡片默认开启
     InvalidateRect(GetDlgItem(g_settingsPage, IDC_RUN_MODE_POLL), NULL, TRUE);
     InvalidateRect(GetDlgItem(g_settingsPage, IDC_RUN_MODE_EVENT), NULL, TRUE);
     EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_EDIT), TRUE);
     EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_TIMEOUT_EDIT), TRUE);
     EnableWindow(GetDlgItem(g_settingsPage, IDC_COVER_WINDOW), TRUE); // 提醒默认开启，故覆盖开关可用
-    EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_FOLLOW), TRUE); // 提醒默认开启
-    EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_REMINDER), TRUE); // 拦截与提醒默认均开启
     EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_NOTIFY), TRUE); // 拦截与气泡通知默认均开启
     EnableWindow(GetDlgItem(g_settingsPage, IDC_DUP_WINDOW_EDIT), TRUE); // 拦截默认开启，故判定时间可编辑
     EnableWindow(GetDlgItem(g_settingsPage, IDC_POLL_EDIT), TRUE); // 运行模式默认轮询，扫描间隔可编辑
@@ -1416,9 +1375,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // 拦截重复启动 与 拦截后气泡通知：两个独立开关（默认均开启）
         mkCtl(L"BUTTON", L"拦截重复启动", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_DUP, kPageIndent, 10);
         // 气泡通知控制下方标题/内容的可编辑性
-        mkCtl(L"BUTTON", L"拦截到重复启动时系统通知", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_NOTIFY, kPageIndent, 10);
-        // 拦截重复启动时，除系统气泡通知外是否也弹出软件自己的提醒卡片（与"提醒"功能相互独立，默认开启）
-        mkCtl(L"BUTTON", L"拦截到重复启动时同时弹出提醒", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_REMINDER, kPageIndent, 10);
+        mkCtl(L"BUTTON", L"拦截到重复启动时气泡通知", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_NOTIFY, kPageIndent, 10);
         // 重复启动判定时间（在这个时间窗口内再次启动才算重复；仅在开启拦截时可用）
         mkCtl(L"STATIC", L"重复启动判定时间（毫秒）", 0, 20, NULL, kPageIndent, 4);
         mkCtl(L"EDIT", L"2000", ES_AUTOHSCROLL | ES_NUMBER, 26, (HMENU)IDC_DUP_WINDOW_EDIT, kPageIndent, 10);
@@ -1436,8 +1393,6 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         secLine();
         // 其他程序启动时提醒
         mkCtl(L"BUTTON", L"其他软件启动时提醒", BS_AUTOCHECKBOX, 24, (HMENU)IDC_LAUNCH_REMINDER, kPageIndent, 10);
-        // 提示框定位：作者原版跟随最近点击位置/目标窗口上沿（默认开启）；关闭后固定在屏幕底部中央
-        mkCtl(L"BUTTON", L"提示框跟随点击位置", BS_AUTOCHECKBOX, 24, (HMENU)IDC_REMINDER_FOLLOW, kPageIndent, 10);
         // 提醒内容（仅开启时可编辑）
         mkCtl(L"STATIC", L"提醒内容", 0, 20, NULL, kPageIndent, 4);
         mkCtl(L"EDIT", L"", ES_AUTOHSCROLL, 26, (HMENU)IDC_REMINDER_EDIT, kPageIndent, 4);
@@ -1494,8 +1449,6 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         CheckDlgButton(page, IDC_BLOCK_DUP, g_settings.blockDup ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(page, IDC_BLOCK_NOTIFY, g_settings.blockNotify ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(page, IDC_COVER_WINDOW, g_settings.coverWindow ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(page, IDC_REMINDER_FOLLOW, g_settings.reminderFollow ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(page, IDC_BLOCK_REMINDER, g_settings.blockReminder ? BST_CHECKED : BST_UNCHECKED);
         SetWindowTextW(GetDlgItem(page, IDC_REMINDER_EDIT), EffectiveReminderContent().c_str());
         SetDlgItemInt(page, IDC_REMINDER_TIMEOUT_EDIT, (int)g_settings.reminderTimeoutMs, FALSE);
         SetWindowTextW(GetDlgItem(page, IDC_TITLE_EDIT), g_settings.titleFormat.c_str());
@@ -1510,8 +1463,6 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         EnableWindow(GetDlgItem(page, IDC_REMINDER_EDIT), remindOn);
         EnableWindow(GetDlgItem(page, IDC_REMINDER_TIMEOUT_EDIT), remindOn);
         EnableWindow(GetDlgItem(page, IDC_COVER_WINDOW), remindOn);
-        EnableWindow(GetDlgItem(page, IDC_REMINDER_FOLLOW), remindOn);
-        EnableWindow(GetDlgItem(page, IDC_BLOCK_REMINDER), g_settings.blockDup && remindOn);
         // 拦截关闭时，"拦截气泡通知"选项、判定时间及标题/内容一并禁用
         EnableWindow(GetDlgItem(page, IDC_BLOCK_NOTIFY), g_settings.blockDup);
         EnableWindow(GetDlgItem(page, IDC_DUP_WINDOW_EDIT), g_settings.blockDup);
@@ -1670,7 +1621,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     case WM_COMMAND:
         switch (LOWORD(wp)) {
-        // 勾选类开关改动即时落盘并生效（不必等关闭设置窗口）；输入框仍在关闭窗口时保存
+        // 各控件只在勾选/输入时调整相互的可用状态，真正的落盘在关闭设置窗口时进行
         case IDC_EXIT_BTN:
             if (g_settingsPage) SaveSettings(); // 退出软件前把未保存的改动落盘
             DestroyWindow(hwnd);
@@ -1704,10 +1655,6 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_TIMEOUT_EDIT), on);
                 // 覆盖功能依附于提醒功能：提醒关闭时置灰不可勾选（勾选状态保留）
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_COVER_WINDOW), on);
-                EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_FOLLOW), on);
-                bool dupOn = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_DUP) == BST_CHECKED;
-                EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_REMINDER), dupOn && on);
-                SaveSettings(); // 即时生效
             }
             break;
         case IDC_BLOCK_DUP: // 关闭拦截时，拦截气泡通知选项及其文案一并禁用
@@ -1718,9 +1665,6 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_DUP_WINDOW_EDIT), dup);
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_TITLE_EDIT), dup && noti);
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_CONTENT_EDIT), dup && noti);
-                bool remOn = IsDlgButtonChecked(g_settingsPage, IDC_LAUNCH_REMINDER) == BST_CHECKED;
-                EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_REMINDER), dup && remOn);
-                SaveSettings(); // 即时生效
             }
             break;
         case IDC_BLOCK_NOTIFY:
@@ -1729,15 +1673,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 bool dup = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_DUP) == BST_CHECKED;
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_TITLE_EDIT), dup && on); // 与创建时的判定保持一致
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_CONTENT_EDIT), dup && on);
-                SaveSettings(); // 即时生效
             }
-            break;
-        // 其余勾选类开关：点击后立刻落盘，正在运行的提醒/拦截会立即按新设置执行
-        case IDC_STARTUP_NOTIFY:
-        case IDC_COVER_WINDOW:
-        case IDC_REMINDER_FOLLOW:
-        case IDC_BLOCK_REMINDER:
-            if (HIWORD(wp) == BN_CLICKED) SaveSettings();
             break;
         case IDC_WL_ADD: {
             wchar_t fname[MAX_PATH] = { 0 };
@@ -2291,7 +2227,7 @@ static bool TargetProcessExited(DWORD pid) {
 }
 
 // 计算提醒该出现在哪：锚点上方 8px、水平居中，并钳制在所在显示器工作区内。
-// placedBelow=true 表示上方放不下（锚点贴着屏幕顶部），于是改放到锚点下方，
+// placedBelow=true 表示上方放不下（点击位置贴着屏幕顶部），于是改放到了锚点下方，
 // 弹出动画的方向也要跟着反过来（从上往下）。
 static RECT ComputeReminderRect(POINT anchor, int w, int h, bool& placedBelow) {
     HMONITOR mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
@@ -2910,14 +2846,12 @@ static void ReminderTimerTick(ReminderInst* r) {
         RECT wr;
         HWND hw = NULL;
         bool hasWnd = FindVisibleMainWindow(r->targetPid, wr, &hw);
+        // 第②级定位：没拿到点击位置时，主窗口一出现就贴到窗口上沿
+        // （开启"覆盖目标窗口"时不在这里贴，交给下面的覆盖动画一次到位，避免动画起点错位）
         EnterCriticalSection(&g_settingsLock);
         bool cover = g_settings.coverWindow;
-        bool follow = g_settings.reminderFollow;
         LeaveCriticalSection(&g_settingsLock);
-        // 第②级定位：没拿到点击位置时，主窗口一出现就贴到窗口上沿
-        // （开启"覆盖目标窗口"时不在这里贴，交给下面的覆盖动画一次到位，避免动画起点错位；
-        //   设置里关闭"提示框跟随点击位置"后停用动态定位，固定底部中央不动）
-        if (follow && hasWnd && !cover && !r->anchoredToClick && !r->anchoredToWnd) {
+        if (hasWnd && !cover && !r->anchoredToClick && !r->anchoredToWnd) {
             POINT a = { (wr.left + wr.right) / 2, wr.top };
             bool below = false;
             RECT rc = ComputeReminderRect(a, r->w, r->h, below);
@@ -3128,27 +3062,16 @@ static void ShowReminder(DWORD pid, const std::wstring& text, const std::wstring
     if (r->icon) r->iconBmp = Gdiplus::Bitmap::FromHICON(r->icon);
     r->dirty = true;
 
-    // 落点：开启"提示框跟随点击位置"（默认，作者原版行为）时
-    //   ① 用户点击位置上方；③ 兜底为屏幕底部中央（主窗口出现后交给定时器贴到窗口上沿）。
-    // 关闭该开关后固定为主显示器工作区底部中央，不再跟随点击/窗口位置移动。
-    bool follow;
-    EnterCriticalSection(&g_settingsLock);
-    follow = g_settings.reminderFollow;
-    LeaveCriticalSection(&g_settingsLock);
+    // 落点：① 用户点击位置上方；③ 兜底为屏幕底部中央（主窗口出现后交给定时器重定位）
     POINT anchor;
     bool placedBelow = false;
-    if (follow && GetLastClickPoint(anchor, now)) {
+    if (GetLastClickPoint(anchor, now)) {
         r->anchoredToClick = true; // 第①级定位
     } else {
         MONITORINFO mi;
         mi.cbSize = sizeof(mi);
         HMONITOR mon = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-        if (!mon || !GetMonitorInfoW(mon, &mi)) {
-            mi.rcWork.left = 0;
-            mi.rcWork.top = 0;
-            mi.rcWork.right = GetSystemMetrics(SM_CXSCREEN);
-            mi.rcWork.bottom = GetSystemMetrics(SM_CYSCREEN);
-        }
+        GetMonitorInfoW(mon, &mi);
         anchor.x = (mi.rcWork.left + mi.rcWork.right) / 2;
         anchor.y = mi.rcWork.bottom - OverlayH() - Sx(60);
     }
@@ -3191,7 +3114,7 @@ static bool IsLaunchClick(POINT pt) {
            _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0;  // Win11 开始菜单/搜索
 }
 
-// 低层鼠标钩子：记录最近一次左键点击（供覆盖层"跟随点击位置"定位）。
+// 低层鼠标钩子：记录最近一次左键点击（供覆盖层第①级定位）。
 // 另外，若点击可能拉起新程序，就唤醒轮询循环并进入 2 秒的快速扫描期——
 // 这样即使扫描间隔设得较大（如 500ms），也能抓住“启动即退出”的第二实例；
 // 空闲时没有点击，仍完全按用户设置的间隔扫描。
@@ -3253,38 +3176,18 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 拦截到重复启动：第一次拦下就立刻弹气泡（原来要等连点结束、防抖 700ms 才弹，
         // 通知会迟到，且显示的是最后一次点击的软件名）。
         // 同一波连点（落在判定时间窗口内）只弹一条，避免连点刷屏。
-        // 是否弹系统气泡由 blockNotify 决定；关闭"拦截时同时弹出提醒"(blockReminder) 时，
-        // 把这次重复启动连带的软件提醒卡片收掉（不然首实例弹出的卡片会留在屏幕上，看起来开关无效）。
         LaunchEvent* e = (LaunchEvent*)lp;
         if (e) {
-            EnterCriticalSection(&g_settingsLock);
-            bool blockNotify   = g_settings.blockNotify;
-            bool blockReminder = g_settings.blockReminder;
-            LeaveCriticalSection(&g_settingsLock);
-            if (blockNotify) {
-                ULONGLONG now = GetTickCount64();
-                DWORD gap = GetDupWindowMs();
-                if (g_lastBlockBalloonTick == 0 || now - g_lastBlockBalloonTick >= (ULONGLONG)gap) {
-                    g_lastBlockBalloonTick = now;
-                    std::wstring app = GetAppDisplayName(e->pid, e->path, e->exe);
-                    std::wstring titleFmt, contentFmt;
-                    GetFormats(titleFmt, contentFmt);
-                    std::wstring title   = ReplaceTokens(titleFmt, app);
-                    std::wstring content = ConvertEscapes(ReplaceTokens(contentFmt, app));
-                    ShowBalloon(title.c_str(), content.c_str());
-                }
-            }
-            if (!blockReminder) {
-                std::wstring pkey = Lower(e->path);
-                std::wstring ekey = Lower(e->exe);
-                for (size_t i = 0; i < g_rems.size(); ++i) {
-                    ReminderInst* r = g_rems[i];
-                    if (!r) continue;
-                    bool match = (!pkey.empty() && (r->key == pkey || r->exePath == pkey)) ||
-                                 (!ekey.empty() && r->exeName == ekey);
-                    if (match && r->phase != kRemPhaseFade && r->phase != kRemPhaseCover)
-                        StartReminderFade(r, kFadeMs);
-                }
+            ULONGLONG now = GetTickCount64();
+            DWORD gap = GetDupWindowMs();
+            if (g_lastBlockBalloonTick == 0 || now - g_lastBlockBalloonTick >= (ULONGLONG)gap) {
+                g_lastBlockBalloonTick = now;
+                std::wstring app = GetAppDisplayName(e->pid, e->path, e->exe);
+                std::wstring titleFmt, contentFmt;
+                GetFormats(titleFmt, contentFmt);
+                std::wstring title   = ReplaceTokens(titleFmt, app);
+                std::wstring content = ConvertEscapes(ReplaceTokens(contentFmt, app));
+                ShowBalloon(title.c_str(), content.c_str());
             }
             delete e;
         }
@@ -3355,59 +3258,14 @@ static std::map<DWORD, ProcEntry> EnumProcs() {
     return out;
 }
 
-// 程序是否位于 Windows 系统目录（%WINDIR%，含 System32 / SysWOW64 等子目录）下
-static bool IsInSystemDir(const std::wstring& fullPath) {
-    if (fullPath.empty()) return false;
-    wchar_t windir[MAX_PATH];
-    UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return false;
-    std::wstring dir(windir, n);
-    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
-    if (dir.empty() || fullPath.size() <= dir.size()) return false;
-    if (_wcsnicmp(fullPath.c_str(), dir.c_str(), dir.size()) != 0) return false;
-    wchar_t next = fullPath[dir.size()];
-    return next == L'\\' || next == L'/';
-}
-
-// Windows 系统目录下属于“日常会用到的自带应用”的程序：不享受系统目录白名单，照常拦截。
-// 用户常把它们的快捷方式放在桌面/任务栏，连点时希望只保留第一个实例；
-// 其余系统目录程序（cmd、taskmgr、mmc 等与系统自身相关的）仍然白名单豁免。
-static const wchar_t* const kSysDirUserApps[] = {
-    L"notepad.exe", L"calc.exe", L"mspaint.exe", L"charmap.exe", L"snippingtool.exe",
-    L"osk.exe", L"magnify.exe", L"narrator.exe", L"write.exe", L"wordpad.exe",
-    L"mstsc.exe", L"stikynot.exe",
-};
-static bool IsSysDirUserApp(const std::wstring& key) {
-    for (const wchar_t* n : kSysDirUserApps)
-        if (key == n) return true;
-    return false;
-}
-
-// 是否 Microsoft Store / UWP 应用：进程位于 ...\WindowsApps\ 目录下
-static bool IsStoreAppPath(const std::wstring& fullPath) {
-    if (fullPath.empty()) return false;
-    return Lower(fullPath).find(L"\\windowsapps\\") != std::wstring::npos;
-}
-
-// 是否“由用户点击图标拉起”的父进程：
-//   - 桌面快捷方式 / 任务栏 / 文件管理器双击 -> explorer.exe
-//   - 部分 UWP 应用 -> ApplicationFrameHost.exe
-//   - Win11 商店应用（如计算器 CalculatorApp.exe）由 sihost.exe 激活（仅限 WindowsApps 下的进程）
-static bool IsUserLaunchParent(const std::wstring& parentLower, const std::wstring& fullPath) {
-    if (parentLower == L"explorer.exe" || parentLower == L"applicationframehost.exe") return true;
-    if (parentLower == L"sihost.exe" && IsStoreAppPath(fullPath)) return true;
-    return false;
-}
-
-// 是否豁免（不拦截）：程序自身、explorer.exe、白名单、Windows 系统目录下与系统相关的程序。
-// 系统目录里的日常自带应用（见 kSysDirUserApps）不豁免，照常拦截（桌面/任务栏快捷方式、
-// 复制到其他目录的副本都按普通程序处理）。
+// 是否豁免（不拦截）：程序自身、explorer.exe、白名单。
+// 注意：不再豁免整个 %WINDIR% —— 系统自带应用（计算器 calc.exe、记事本 notepad.exe 等）
+// 也需要拦截，否则用户连点计算器/记事本不会被拦到。若某程序不想拦截，加入白名单即可。
 // 系统后台进程不会被误杀，因为下面的监控只处理”由用户点击图标拉起”的进程。
-static bool IsExempt(const std::wstring& exeName, const std::wstring& fullPath) {
+static bool IsExempt(const std::wstring& exeName) {
     std::wstring key = Lower(exeName);
     if (key == g_ownExeLower) return true;
     if (key == L"explorer.exe") return true; // 资源管理器本体：多开文件窗口是正常需求，永不拦截
-    if (IsInSystemDir(fullPath) && !IsSysDirUserApp(key)) return true; // 系统相关程序：白名单豁免
     EnterCriticalSection(&g_settingsLock);
     bool inWl = false;
     for (auto& w : g_settings.whitelist) {
@@ -3460,14 +3318,15 @@ static bool QueryProcPathAndTime(DWORD pid, std::wstring& path, ULONGLONG& creat
     return ok;
 }
 
-// 目标 pid 是否由“用户点击图标”拉起（父进程为 explorer / ApplicationFrameHost / 激活商店应用的 sihost）
-static bool IsUserLaunched(DWORD pid, const std::wstring& fullPath) {
+// 目标 pid 的父进程是否为 explorer.exe / ApplicationFrameHost.exe（即“由用户点击图标拉起”）
+static bool IsUserLaunched(DWORD pid) {
     std::map<DWORD, ProcEntry> snap = EnumProcs();
     auto it = snap.find(pid);
     if (it == snap.end()) return false;
     auto pit = snap.find(it->second.parentPid);
     if (pit == snap.end()) return false;
-    return IsUserLaunchParent(Lower(pit->second.exe), fullPath);
+    std::wstring p = Lower(pit->second.exe);
+    return p == L"explorer.exe" || p == L"applicationframehost.exe";
 }
 
 // 是否还有同名实例存活（强保证“至少留一个”）。cur 为空时现抓一次快照（窗口事件模式用）。
@@ -3484,43 +3343,23 @@ static bool HasOtherInstance(const std::wstring& exeLower, DWORD excludePid,
     return false;
 }
 
-// 进程已存活时长（毫秒，按进程创建时间算）；取不到返回 (ULONGLONG)-1
-static ULONGLONG ProcAgeMs(DWORD pid) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return (ULONGLONG)-1;
-    FILETIME ct = { 0, 0 }, et = { 0, 0 }, kt = { 0, 0 }, ut = { 0, 0 };
-    bool ok = GetProcessTimes(h, &ct, &et, &kt, &ut) != 0;
-    CloseHandle(h);
-    if (!ok) return (ULONGLONG)-1;
-    FILETIME nowFt;
-    GetSystemTimeAsFileTime(&nowFt);
-    ULONGLONG c = FileTimeToU64(ct);
-    ULONGLONG n = FileTimeToU64(nowFt);
-    if (n <= c) return 0;
-    return (n - c) / 10000; // 100ns -> ms
-}
-
 // 一次“用户启动了一个程序”的公共处理：发启动提醒，并判断是否重复启动。
 static void HandleNewProcess(DWORD pid, const std::wstring& exe,
                              const std::wstring& fullPath,
                              const std::map<DWORD, ProcEntry>* cur) {
     ULONGLONG now = GetTickCount64();
-    bool blockDup, remind, blockReminder;
+    bool blockDup, blockNotify, remind;
     EnterCriticalSection(&g_settingsLock);
-    blockDup      = g_settings.blockDup;
-    remind        = g_settings.launchReminder;
-    blockReminder = g_settings.blockReminder;
+    blockDup    = g_settings.blockDup;
+    blockNotify = g_settings.blockNotify;
+    remind      = g_settings.launchReminder;
     LeaveCriticalSection(&g_settingsLock);
     DWORD dupWindow = GetDupWindowMs();
 
-    // 启动提醒：检测到软件被用户拉起就提醒（无论是否重复）。
-    // 被判定为重复启动并拦截时，是否还弹软件自己的提醒卡片由 blockReminder 开关决定
-    // （Windows 系统气泡通知由 blockNotify 单独控制）。
-    bool blocked = false;
-    auto postReminder = [&]() {
-        if (remind && (!blocked || blockReminder))
-            PostMessageW(g_trayWnd, WM_REMINDER, 0, (LPARAM)new LaunchEvent{ pid, fullPath, exe });
-    };
+    // 启动提醒：只要检测到软件被用户拉起就提醒（无论是否重复 / 是否被拦截）。
+    // 白名单在调用前已排除。
+    if (remind)
+        PostMessageW(g_trayWnd, WM_REMINDER, 0, (LPARAM)new LaunchEvent{ pid, fullPath, exe });
 
     // 去重键优先用全路径：不同目录下的同名程序（各自的 setup.exe / Launcher.exe）
     // 不是彼此的“第二实例”，不应互相拦截；取不到路径时退回文件名。
@@ -3535,38 +3374,20 @@ static void HandleNewProcess(DWORD pid, const std::wstring& exe,
         // 让它成为存活的实例，避免“拦截后一个都不剩”。
         if (HasOtherInstance(exeLower, pid, cur) && blockDup) {
             // 判定为连点造成的重复启动：结束新进程（是否弹气泡由 blockNotify 另行决定）
-            // 刚创建的进程要等它满 kKillGraceMs 再结束：初始化尚未完成就 TerminateProcess
-            // 会让资源管理器弹“Windows 无法访问指定设备、路径或文件”的系统错误框。
-            ULONGLONG age = ProcAgeMs(pid);
-            if (age == (ULONGLONG)-1 || age < kKillGraceMs) {
-                DWORD waitMs = (age == (ULONGLONG)-1) ? kKillGraceMs : (DWORD)(kKillGraceMs - age);
-                Sleep(waitMs);
-                // 等待期间原实例可能已退出：重新确认还有同名实例存活，避免把最后一个也结束掉
-                if (!HasOtherInstance(exeLower, pid, nullptr)) {
-                    g_launchTimes[key] = now;
-                    postReminder();
-                    return;
-                }
-            }
             HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
             BOOL killed = FALSE;
             if (h) {
                 killed = TerminateProcess(h, 1);
                 CloseHandle(h);
             }
-            if (killed) {
-                blocked = true;
-                // 总是通知 UI 线程：气泡是否弹由其中的 blockNotify 判断，
-                // 关闭"同时弹出提醒"时还要靠它收掉已有的提醒卡片
+            if (killed && blockNotify)
                 PostMessageW(g_trayWnd, WM_BLOCKED, 0,
                              (LPARAM)new LaunchEvent{ pid, fullPath, exe });
-            }
         }
         g_launchTimes[key] = now; // 刷新时间，判定窗口内连续第 3 次点击也能拦住
     } else {
         g_launchTimes[key] = now;
     }
-    postReminder();
 }
 
 // 清理过期的启动记录（保留 2 倍窗口，给“启动即退出”的存根留出识别余地）
@@ -3597,6 +3418,7 @@ static void RunPollingMonitor() {
         else Sleep(waitMs);
         if (GetRunMode() != kRunModePolling) return; // 切换到了窗口事件模式
 
+        ULONGLONG now = GetTickCount64();
         auto cur = EnumProcs();
         if (cur.empty()) continue; // 快照失败：跳过本轮且不更新基准，否则下一轮会把所有进程当成新启动
 
@@ -3604,18 +3426,17 @@ static void RunPollingMonitor() {
             DWORD pid = kv.first;
             const std::wstring& exe = kv.second.exe;
             if (prev.count(pid)) continue; // 非新出现的进程
+            if (IsExempt(exe)) continue;
 
             // 只处理“用户点击图标”发起的启动：
             //   - 桌面快捷方式 / 任务栏 / 文件管理器双击 -> 父进程是 explorer.exe
-            //   - 应用商店(UWP)程序 -> ApplicationFrameHost.exe，或 sihost.exe 激活的 WindowsApps 进程
+            //   - 应用商店(UWP)程序（如新版计算器） -> 由 ApplicationFrameHost.exe 拉起
             // 其余一律忽略，避免误杀浏览器等软件自己派生的同名子进程（如 msedge、claude 的多进程）。
             // 父进程直接用快照里的文件名判断（父进程长期存在，必在快照中），与 WinUI 版一致。
             auto pit = cur.find(kv.second.parentPid);
             if (pit == cur.end()) continue;
             std::wstring parentName = Lower(pit->second.exe);
-            if (parentName != L"explorer.exe" && parentName != L"applicationframehost.exe"
-                && parentName != L"sihost.exe")
-                continue;
+            if (parentName != L"explorer.exe" && parentName != L"applicationframehost.exe") continue;
 
             // 取进程全路径（在拦截之前取：读 VERSIONINFO 只依赖磁盘文件，进程死不死无影响）
             std::wstring fullPath;
@@ -3628,16 +3449,11 @@ static void RunPollingMonitor() {
                     CloseHandle(h);
                 }
             }
-            if (!IsUserLaunchParent(parentName, fullPath)) continue; // sihost 只认 WindowsApps 下的商店应用
 
-            if (IsExempt(exe, fullPath)) continue;
             HandleNewProcess(pid, exe, fullPath, &cur);
         }
 
-        // 清理必须用“处理完本批新进程之后”的时间：HandleNewProcess 记录的启动时间
-        // 晚于循环开头取的快照时间，若拿旧时间做无符号减法会下溢成极大值，
-        // 把刚写入的启动记录当场清掉，导致之后的重复启动永远识别不出来。
-        PruneLaunchTimes(GetTickCount64(), GetDupWindowMs());
+        PruneLaunchTimes(now, GetDupWindowMs());
         prev = cur;
     }
 }
@@ -3714,9 +3530,9 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     if (sit != g_seenEventPids.end() && sit->second == createFt) return; // 同一进程的后续窗口
     g_seenEventPids[pid] = createFt;
 
-    if (IsExempt(exe, path)) return;
+    if (IsExempt(exe)) return;
     // UWP 应用已由可见的框架窗口/CoreWindow 确认是用户界面，不再要求父进程是 explorer
-    if (!fromUwp && !uwpWindow && !IsUserLaunched(pid, path)) return;
+    if (!fromUwp && !uwpWindow && !IsUserLaunched(pid)) return;
 
     HandleNewProcess(pid, exe, path, NULL);
     PruneLaunchTimes(GetTickCount64(), GetDupWindowMs());
@@ -3835,7 +3651,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         return 1;
     }
 
-    // 低层鼠标钩子：记录用户点击位置（供启动提醒覆盖层定位），并检测可能拉起新程序的点击
+    // 低层鼠标钩子：记录用户点击位置（供启动提醒覆盖层定位）
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, hInst, 0);
 
     // 启动时通知：软件自身启动完成后弹气泡
