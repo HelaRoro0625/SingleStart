@@ -5,8 +5,8 @@
 //  1. 后台常驻，仅在托盘显示图标，无主窗口。
 //  2. 后台进程监控：发现某程序已有实例在运行、且距上次启动 <= 2 秒内再次被启动时，
 //     判定为"连点造成的重复启动"，立即结束新进程并弹托盘气泡通知。
-//  3. 白名单（列表形式，可增删）、explorer.exe、程序自身永不拦截，也不触发启动提醒；
-//     系统自带应用（计算器、记事本等）同样在拦截范围内。
+//  3. 白名单（列表形式，可增删）、explorer.exe、程序自身、位于 Windows 系统目录
+//     （%WINDIR%，如 System32 / SysWOW64）下的程序永不拦截，也不触发启动提醒。
 //  4. 通知标题/内容可自定义，支持 {app}（软件名称，取自 exe 版本信息的 FileDescription）。
 //  5. 托盘图标：左键单击打开设置；右键菜单可打开设置 / 退出。
 //  6. 开机自启、启动时通知、其他程序启动时提醒、重复启动拦截开关、进程扫描间隔、白名单等设置保存在 HKCU 注册表。
@@ -106,6 +106,10 @@ static const DWORD kPollIntervalMin = 20;        // 可设置的下限：数值�
 static const DWORD kPollIntervalMax = 2000;      // 可设置的上限：数值越大越省 CPU，但可能漏掉短命存根
 // 间隔必须足够小，才能捕捉"重复启动后自己很快退出的第二实例"
 // （例如 TIM、QQ 自带单实例检测，连点时第二个进程存活不足 150ms，间隔太大时会漏掉）
+// 结束被拦截的新进程前的最短等待（毫秒）：等它走完启动初始化。刚创建的进程若在
+// 初始化完成前（实测约 30ms 内）就被 TerminateProcess，资源管理器会弹出
+// “Windows 无法访问指定设备、路径或文件”的系统错误框；这里留足余量。
+static const DWORD kKillGraceMs = 150;
 
 // 运行模式：轮询（默认，兼容旧版）或窗口事件（实验性，空闲时不占 CPU）。
 // 窗口事件模式依赖系统广播的顶层窗口显示事件，看不到完全不创建窗口的进程。
@@ -3258,14 +3262,28 @@ static std::map<DWORD, ProcEntry> EnumProcs() {
     return out;
 }
 
-// 是否豁免（不拦截）：程序自身、explorer.exe、白名单。
-// 注意：不再豁免整个 %WINDIR% —— 系统自带应用（计算器 calc.exe、记事本 notepad.exe 等）
-// 也需要拦截，否则用户连点计算器/记事本不会被拦到。若某程序不想拦截，加入白名单即可。
+// 程序是否位于 Windows 系统目录（%WINDIR%，含 System32 / SysWOW64 等子目录）下
+static bool IsInSystemDir(const std::wstring& fullPath) {
+    if (fullPath.empty()) return false;
+    wchar_t windir[MAX_PATH];
+    UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    std::wstring dir(windir, n);
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+    if (dir.empty() || fullPath.size() <= dir.size()) return false;
+    if (_wcsnicmp(fullPath.c_str(), dir.c_str(), dir.size()) != 0) return false;
+    wchar_t next = fullPath[dir.size()];
+    return next == L'\\' || next == L'/';
+}
+
+// 是否豁免（不拦截）：程序自身、explorer.exe、白名单、Windows 系统目录下的程序。
+// 系统目录里的程序（charmap、cmd、regedit 等）一律豁免，避免误拦系统工具。
 // 系统后台进程不会被误杀，因为下面的监控只处理”由用户点击图标拉起”的进程。
-static bool IsExempt(const std::wstring& exeName) {
+static bool IsExempt(const std::wstring& exeName, const std::wstring& fullPath) {
     std::wstring key = Lower(exeName);
     if (key == g_ownExeLower) return true;
     if (key == L"explorer.exe") return true; // 资源管理器本体：多开文件窗口是正常需求，永不拦截
+    if (IsInSystemDir(fullPath)) return true; // Windows 系统目录下的程序：白名单豁免
     EnterCriticalSection(&g_settingsLock);
     bool inWl = false;
     for (auto& w : g_settings.whitelist) {
@@ -3343,6 +3361,22 @@ static bool HasOtherInstance(const std::wstring& exeLower, DWORD excludePid,
     return false;
 }
 
+// 进程已存活时长（毫秒，按进程创建时间算）；取不到返回 (ULONGLONG)-1
+static ULONGLONG ProcAgeMs(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return (ULONGLONG)-1;
+    FILETIME ct = { 0, 0 }, et = { 0, 0 }, kt = { 0, 0 }, ut = { 0, 0 };
+    bool ok = GetProcessTimes(h, &ct, &et, &kt, &ut) != 0;
+    CloseHandle(h);
+    if (!ok) return (ULONGLONG)-1;
+    FILETIME nowFt;
+    GetSystemTimeAsFileTime(&nowFt);
+    ULONGLONG c = FileTimeToU64(ct);
+    ULONGLONG n = FileTimeToU64(nowFt);
+    if (n <= c) return 0;
+    return (n - c) / 10000; // 100ns -> ms
+}
+
 // 一次“用户启动了一个程序”的公共处理：发启动提醒，并判断是否重复启动。
 static void HandleNewProcess(DWORD pid, const std::wstring& exe,
                              const std::wstring& fullPath,
@@ -3374,6 +3408,18 @@ static void HandleNewProcess(DWORD pid, const std::wstring& exe,
         // 让它成为存活的实例，避免“拦截后一个都不剩”。
         if (HasOtherInstance(exeLower, pid, cur) && blockDup) {
             // 判定为连点造成的重复启动：结束新进程（是否弹气泡由 blockNotify 另行决定）
+            // 刚创建的进程要等它满 kKillGraceMs 再结束：初始化尚未完成就 TerminateProcess
+            // 会让资源管理器弹“Windows 无法访问指定设备、路径或文件”的系统错误框。
+            ULONGLONG age = ProcAgeMs(pid);
+            if (age == (ULONGLONG)-1 || age < kKillGraceMs) {
+                DWORD waitMs = (age == (ULONGLONG)-1) ? kKillGraceMs : (DWORD)(kKillGraceMs - age);
+                Sleep(waitMs);
+                // 等待期间原实例可能已退出：重新确认还有同名实例存活，避免把最后一个也结束掉
+                if (!HasOtherInstance(exeLower, pid, nullptr)) {
+                    g_launchTimes[key] = now;
+                    return;
+                }
+            }
             HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
             BOOL killed = FALSE;
             if (h) {
@@ -3418,7 +3464,6 @@ static void RunPollingMonitor() {
         else Sleep(waitMs);
         if (GetRunMode() != kRunModePolling) return; // 切换到了窗口事件模式
 
-        ULONGLONG now = GetTickCount64();
         auto cur = EnumProcs();
         if (cur.empty()) continue; // 快照失败：跳过本轮且不更新基准，否则下一轮会把所有进程当成新启动
 
@@ -3426,7 +3471,6 @@ static void RunPollingMonitor() {
             DWORD pid = kv.first;
             const std::wstring& exe = kv.second.exe;
             if (prev.count(pid)) continue; // 非新出现的进程
-            if (IsExempt(exe)) continue;
 
             // 只处理“用户点击图标”发起的启动：
             //   - 桌面快捷方式 / 任务栏 / 文件管理器双击 -> 父进程是 explorer.exe
@@ -3450,10 +3494,14 @@ static void RunPollingMonitor() {
                 }
             }
 
+            if (IsExempt(exe, fullPath)) continue;
             HandleNewProcess(pid, exe, fullPath, &cur);
         }
 
-        PruneLaunchTimes(now, GetDupWindowMs());
+        // 清理必须用“处理完本批新进程之后”的时间：HandleNewProcess 记录的启动时间
+        // 晚于循环开头取的快照时间，若拿旧时间做无符号减法会下溢成极大值，
+        // 把刚写入的启动记录当场清掉，导致之后的重复启动永远识别不出来。
+        PruneLaunchTimes(GetTickCount64(), GetDupWindowMs());
         prev = cur;
     }
 }
@@ -3530,7 +3578,7 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     if (sit != g_seenEventPids.end() && sit->second == createFt) return; // 同一进程的后续窗口
     g_seenEventPids[pid] = createFt;
 
-    if (IsExempt(exe)) return;
+    if (IsExempt(exe, path)) return;
     // UWP 应用已由可见的框架窗口/CoreWindow 确认是用户界面，不再要求父进程是 explorer
     if (!fromUwp && !uwpWindow && !IsUserLaunched(pid)) return;
 
