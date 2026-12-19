@@ -11,8 +11,8 @@
 //  4. 通知标题/内容可自定义，支持 {app}（软件名称，取自 exe 版本信息的 FileDescription）。
 //  5. 托盘图标：左键单击打开设置；右键菜单可打开设置 / 退出。
 //  6. 开机自启、启动时通知、其他程序启动时提醒、重复启动拦截开关、进程扫描间隔、白名单等设置保存在 HKCU 注册表。
-//  7. 其他程序启动时提醒：检测到软件启动时，在屏幕上方显示无按钮的圆角提醒，随后自动淡出。
-//     弹出时同时播放"快速渐显 + 上滑回弹"动画（点击位置在屏幕顶部时改为下滑），
+//  7. 其他程序启动时提醒：检测到软件启动时，在屏幕底部中央显示无按钮的圆角提醒，随后自动淡出。
+//     弹出时同时播放"快速渐显 + 上滑回弹"动画，
 //     整条提醒是自绘的抗锯齿卡片，并跟随系统深浅色。
 //  8. 可选（设置里开关，需先开启"其他软件启动时提醒"，默认关闭）：目标软件窗口真正显示后，
 //     提醒移动到该窗口的位置、放大到窗口大小覆盖其上，然后渐隐消失。
@@ -78,7 +78,6 @@ static const wchar_t* kDefaultContent = L"无需再打开{app}！";
 static const DWORD kDefaultReminderTimeout = 5000; // 启动提醒默认显示时长（毫秒）
 static const DWORD kReminderTimeoutMin      = 500;
 static const DWORD kReminderTimeoutMax      = 60000;
-static const DWORD kClickFreshMs            = 3000; // 钩子记录到的点击在此时限内才视为"本次启动的点击位置"
 static const int   kOverlayW  = 360;
 static const int   kOverlayH  = 48;
 static const wchar_t* kReminderClass = L"SingleStart_ReminderClass";
@@ -234,15 +233,9 @@ struct LaunchEvent {
     std::wstring exe;  // 快照里的文件名（兜底用）
 };
 
-// 低层鼠标钩子：记录最近一次左键点击的屏幕坐标。
-// 注：触控在 Win10/11 上不保证注入鼠标消息，故此处只是"点击位置"的首选来源，
-// 拿不到时覆盖层会改按目标程序主窗口定位（见 ShowReminder / ReminderTimerTick）。
-static HHOOK g_mouseHook = NULL;
-static POINT g_lastClick = { -1, -1 };
-static ULONGLONG g_lastClickTick = 0;
-static bool g_hasClick = false;
-// 最近一次"可能拉起新程序"的点击（任务栏/桌面/开始菜单/资源管理器）：
+// 低层鼠标钩子：检测"可能拉起新程序"的点击（任务栏/桌面/开始菜单/资源管理器）。
 // 轮询模式据此在点击后的 2 秒内临时提高扫描频率，抓住启动即退出的存根；空闲时仍按用户设置的间隔。
+static HHOOK g_mouseHook = NULL;
 static volatile DWORD g_shellClickTick = 0;
 
 // ---------------------------------------------------------------- 深色模式（跟随系统）
@@ -708,14 +701,6 @@ static std::wstring FitMiddleText(const std::wstring& s, const std::wstring& app
     res += tail;
     SelectObject(hdc, oldFont);
     return res;
-}
-
-// 是否还有"新鲜"的用户点击位置（在 kClickFreshMs 内由低层钩子记录）
-static bool GetLastClickPoint(POINT& out, ULONGLONG now) {
-    if (!g_hasClick) return false;
-    if (now - g_lastClickTick > kClickFreshMs) return false;
-    out = g_lastClick;
-    return true;
 }
 
 // ---------------------------------------------------------------- 注册表
@@ -2079,8 +2064,6 @@ struct ReminderInst {
     DWORD timeoutMs = kDefaultReminderTimeout;
     ULONGLONG shownTick = 0;
     int  phase = 0;     // kRemPhase*
-    bool anchoredToClick = false;
-    bool anchoredToWnd = false;
     int  tickCount = 0;
     HFONT font = NULL;
     HICON icon = NULL;               // 被启动软件的程序图标（SHGetFileInfo 取得，左侧展示）
@@ -2245,7 +2228,7 @@ static bool TargetProcessExited(DWORD pid) {
 }
 
 // 计算提醒该出现在哪：锚点上方 8px、水平居中，并钳制在所在显示器工作区内。
-// placedBelow=true 表示上方放不下（点击位置贴着屏幕顶部），于是改放到了锚点下方，
+// placedBelow=true 表示上方放不下（锚点贴着屏幕顶部），于是改放到锚点下方，
 // 弹出动画的方向也要跟着反过来（从上往下）。
 static RECT ComputeReminderRect(POINT anchor, int w, int h, bool& placedBelow) {
     HMONITOR mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
@@ -2814,7 +2797,6 @@ static void StartReminderCover(ReminderInst* r, HWND target, const RECT& wr) {
     r->coverFrom.right = r->x + r->w; r->coverFrom.bottom = r->y + r->h;
     r->coverTo = wr;
     r->targetWnd = target;
-    r->anchoredToWnd = true;
     r->coverDone = true; // 引导动画已经播过，之后超时消失就不必再等目标窗口了
     // 目标尺寸可能很大，先把画布按目标大小备好，动画过程中就不必反复重建位图
     EnsureSurface(r, wr.right - wr.left, wr.bottom - wr.top);
@@ -2864,20 +2846,9 @@ static void ReminderTimerTick(ReminderInst* r) {
         RECT wr;
         HWND hw = NULL;
         bool hasWnd = FindVisibleMainWindow(r->targetPid, wr, &hw);
-        // 第②级定位：没拿到点击位置时，主窗口一出现就贴到窗口上沿
-        // （开启"覆盖目标窗口"时不在这里贴，交给下面的覆盖动画一次到位，避免动画起点错位）
         EnterCriticalSection(&g_settingsLock);
         bool cover = g_settings.coverWindow;
         LeaveCriticalSection(&g_settingsLock);
-        if (hasWnd && !cover && !r->anchoredToClick && !r->anchoredToWnd) {
-            POINT a = { (wr.left + wr.right) / 2, wr.top };
-            bool below = false;
-            RECT rc = ComputeReminderRect(a, r->w, r->h, below);
-            r->x = rc.left;
-            r->y = rc.top;
-            r->anchoredToWnd = true;
-            PresentReminder(r);
-        }
         if (hasWnd) {
             if (cover) {
                 // ④ 目标窗口已经显示：移动到窗口位置并放大到窗口大小，覆盖其上
@@ -3056,8 +3027,6 @@ static void ShowReminder(DWORD pid, const std::wstring& text, const std::wstring
     r->timeoutMs = timeoutMs;
     r->shownTick = now;
     r->tickCount = 0;
-    r->anchoredToClick = false;
-    r->anchoredToWnd = false;
     r->targetWnd = NULL;
     r->baseAlpha = 255;
     r->fadeMs = kFadeMs;
@@ -3080,19 +3049,21 @@ static void ShowReminder(DWORD pid, const std::wstring& text, const std::wstring
     if (r->icon) r->iconBmp = Gdiplus::Bitmap::FromHICON(r->icon);
     r->dirty = true;
 
-    // 落点：① 用户点击位置上方；③ 兜底为屏幕底部中央（主窗口出现后交给定时器重定位）
+    // 落点：固定为主显示器工作区底部中央。不再跟随"最近一次鼠标点击位置"或目标窗口上沿，
+    // 否则点击与进程真正启动稍有不同步时，提示框会出现在鼠标当时所在处或窗口上沿（看起来到处乱飘）。
     POINT anchor;
     bool placedBelow = false;
-    if (GetLastClickPoint(anchor, now)) {
-        r->anchoredToClick = true; // 第①级定位
-    } else {
-        MONITORINFO mi;
-        mi.cbSize = sizeof(mi);
-        HMONITOR mon = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-        GetMonitorInfoW(mon, &mi);
-        anchor.x = (mi.rcWork.left + mi.rcWork.right) / 2;
-        anchor.y = mi.rcWork.bottom - OverlayH() - Sx(60);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) {
+        mi.rcWork.left = 0;
+        mi.rcWork.top = 0;
+        mi.rcWork.right = GetSystemMetrics(SM_CXSCREEN);
+        mi.rcWork.bottom = GetSystemMetrics(SM_CYSCREEN);
     }
+    anchor.x = (mi.rcWork.left + mi.rcWork.right) / 2;
+    anchor.y = mi.rcWork.bottom - OverlayH() - Sx(60);
     RECT rc = ComputeReminderRect(anchor, r->w, r->h, placedBelow);
 
     // ② 弹出动画：默认从下往上滑入（起点比终点低 20px），
@@ -3132,16 +3103,12 @@ static bool IsLaunchClick(POINT pt) {
            _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0;  // Win11 开始菜单/搜索
 }
 
-// 低层鼠标钩子：记录最近一次左键点击（供覆盖层第①级定位）。
-// 另外，若点击可能拉起新程序，就唤醒轮询循环并进入 2 秒的快速扫描期——
+// 低层鼠标钩子：若点击可能拉起新程序，就唤醒轮询循环并进入 2 秒的快速扫描期——
 // 这样即使扫描间隔设得较大（如 500ms），也能抓住“启动即退出”的第二实例；
 // 空闲时没有点击，仍完全按用户设置的间隔扫描。
 static LRESULT CALLBACK MouseHookProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && wp == WM_LBUTTONDOWN) {
         MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lp;
-        g_lastClick = ms->pt;
-        g_lastClickTick = GetTickCount64();
-        g_hasClick = true;
         if (IsLaunchClick(ms->pt)) {
             g_shellClickTick = GetTickCount();
             if (g_monitorWake) SetEvent(g_monitorWake);
@@ -3746,7 +3713,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         return 1;
     }
 
-    // 低层鼠标钩子：记录用户点击位置（供启动提醒覆盖层定位）
+    // 低层鼠标钩子：检测可能拉起新程序的点击（点击后临时提高扫描频率）
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, hInst, 0);
 
     // 启动时通知：软件自身启动完成后弹气泡
