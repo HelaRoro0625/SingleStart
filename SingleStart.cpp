@@ -46,7 +46,20 @@
 #pragma comment(lib, "gdiplus")
 #pragma comment(lib, "uxtheme")
 #endif
-
+// ---------------------------------------------------------------- Win7 兼容
+// 静态链接的 winpthread（libstdc++ 的线程支持层）引用了 Windows 8 才加入 kernel32 的
+// GetSystemTimePreciseAsFileTime；本程序自身并未调用它，但 PE 导入表在加载时就会解析，
+// 未装该 API 的 Win7 上会在启动前报“无法定位程序输入点”。
+// 这里在程序内提供同签名实现（退回 GetSystemTimeAsFileTime），让链接器把 winpthread 的
+// 引用解析到本地，从而不再从 kernel32 导入该函数。（MinGW 专用；MSVC 构建下无副作用）
+extern "C" {
+void WINAPI SS_GetSystemTimePreciseAsFileTimeCompat(LPFILETIME ft) {
+    GetSystemTimeAsFileTime(ft);
+}
+extern void (WINAPI * __imp_GetSystemTimePreciseAsFileTime)(LPFILETIME);
+}
+void (WINAPI * __imp_GetSystemTimePreciseAsFileTime)(LPFILETIME)
+    = SS_GetSystemTimePreciseAsFileTimeCompat;
 // ---------------------------------------------------------------- 常量
 
 static const wchar_t* kMutexName      = L"Local\\SingleStart_SingleInstance";
