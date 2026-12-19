@@ -1416,7 +1416,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // 拦截重复启动 与 拦截后气泡通知：两个独立开关（默认均开启）
         mkCtl(L"BUTTON", L"拦截重复启动", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_DUP, kPageIndent, 10);
         // 气泡通知控制下方标题/内容的可编辑性
-        mkCtl(L"BUTTON", L"拦截到重复启动时气泡通知", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_NOTIFY, kPageIndent, 10);
+        mkCtl(L"BUTTON", L"拦截到重复启动时系统通知", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_NOTIFY, kPageIndent, 10);
         // 拦截重复启动时，除系统气泡通知外是否也弹出软件自己的提醒卡片（与"提醒"功能相互独立，默认开启）
         mkCtl(L"BUTTON", L"拦截到重复启动时同时弹出提醒", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_REMINDER, kPageIndent, 10);
         // 重复启动判定时间（在这个时间窗口内再次启动才算重复；仅在开启拦截时可用）
