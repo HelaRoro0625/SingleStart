@@ -1,6 +1,23 @@
 // util.cpp - 字符串 / 路径 / 版本信息等工具函数
 #include "common.h"
 
+#if defined(__MINGW32__)
+// ---------------------------------------------------------------- Win7 兼容
+// 静态链接的 winpthread（libstdc++ 的线程支持层）引用了 Windows 8 才加入 kernel32 的
+// GetSystemTimePreciseAsFileTime；本程序自身并未调用它，但 PE 导入表在加载时就会解析，
+// 未装该 API 的 Win7 上会在启动前报“无法定位程序输入点”。
+// 这里在程序内提供同签名实现（退回 GetSystemTimeAsFileTime），让链接器把 winpthread 的
+// 引用解析到本地，从而不再从 kernel32 导入该函数。（仅 MinGW 构建需要）
+extern "C" {
+void WINAPI SS_GetSystemTimePreciseAsFileTimeCompat(LPFILETIME ft) {
+    GetSystemTimeAsFileTime(ft);
+}
+extern void (WINAPI * __imp_GetSystemTimePreciseAsFileTime)(LPFILETIME);
+}
+void (WINAPI * __imp_GetSystemTimePreciseAsFileTime)(LPFILETIME)
+    = SS_GetSystemTimePreciseAsFileTimeCompat;
+#endif
+
 std::wstring Lower(const std::wstring& s) {
     std::wstring r = s;
     for (auto& c : r) c = (wchar_t)towlower(c);

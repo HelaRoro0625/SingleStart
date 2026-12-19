@@ -87,6 +87,10 @@ static const DWORD kPollIntervalMin = 20;        // 可设置的下限：数值�
 static const DWORD kPollIntervalMax = 2000;      // 可设置的上限：数值越大越省 CPU，但可能漏掉短命存根
 // 间隔必须足够小，才能捕捉"重复启动后自己很快退出的第二实例"
 // （例如 TIM、QQ 自带单实例检测，连点时第二个进程存活不足 150ms，间隔太大时会漏掉）
+// 结束被拦截的新进程前的最短等待（毫秒）：等它走完启动初始化。刚创建的进程若在
+// 初始化完成前（实测约 30ms 内）就被 TerminateProcess，资源管理器会弹出
+// “Windows 无法访问指定设备、路径或文件”的系统错误框；这里留足余量。
+static const DWORD kKillGraceMs = 150;
 
 // 运行模式：快速响应（轮询，默认，兼容性最好）或低耗能（窗口事件，空闲时不占 CPU）。
 // 低耗能模式依赖系统广播的顶层窗口显示事件，看不到完全不创建窗口的进程。
@@ -134,6 +138,8 @@ static const DWORD kLogLevelError   = 3;
 #define IDC_RUN_MODE_POLL    121 // 运行模式：快速响应（轮询）
 #define IDC_RUN_MODE_EVENT   122 // 运行模式：低耗能（窗口事件）
 #define IDC_ABOUT_BTN        123 // 设置页最底部：关于
+#define IDC_REMINDER_FOLLOW  140 // 提醒卡片跟随点击位置/窗口上沿（作者原版定位；关闭则固定底部中央）
+#define IDC_BLOCK_REMINDER   141 // 拦截到重复启动时同时弹出软件自己的提醒卡片（与系统通知独立）
 #define IDC_LOG_ENABLED      124 // 调试：启用日志记录
 #define IDC_LOG_DEBUG        125 // 调试：日志级别 debug
 #define IDC_LOG_INFO         126 // 调试：日志级别 info
@@ -189,6 +195,8 @@ struct Settings {
     bool  blockDup       = true;   // 拦截重复启动（连点只保留第一个窗口，默认开启）
     bool  blockNotify    = true;   // 拦截到重复启动时气泡通知（默认开启）
     bool  coverWindow    = false;  // 目标软件窗口出现后，提醒移动到该窗口并覆盖（默认关闭）
+    bool  reminderFollow = true;   // 提醒卡片跟随点击位置/窗口上沿（默认开启=作者原版行为；关闭则固定底部中央）
+    bool  blockReminder  = true;   // 拦截到重复启动时同时弹出提醒卡片（默认开启）
     DWORD dupWindowMs = kDefaultDupWindowMs; // 重复启动判定时间（毫秒），监控线程每轮读取
     DWORD runMode = kRunModePolling; // 运行模式：0=快速响应（轮询），1=低耗能（窗口事件）
     std::wstring reminderContent;  // 提醒内容模板（默认与通知标题一致）
@@ -331,6 +339,8 @@ void ShowReminder(DWORD pid, const std::wstring& text, const std::wstring& app,
                   const std::wstring& exeName);
 void ReminderTickAll();
 void AnimClockInit();
+// 拦截到重复启动且关闭“同时弹出提醒”时，收掉该软件已弹出的提醒卡片
+void DismissRemindersForApp(const std::wstring& exePathLower, const std::wstring& exeNameLower);
 
 // ---------------------------------------------------------------- 进程监控（monitor.cpp）
 

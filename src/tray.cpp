@@ -353,20 +353,30 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 拦截到重复启动：第一次拦下就立刻弹气泡（原来要等连点结束、防抖 700ms 才弹，
         // 通知会迟到，且显示的是最后一次点击的软件名）。
         // 同一波连点（落在判定时间窗口内）只弹一条，避免连点刷屏。
+        // 是否弹系统通知由 blockNotify 决定；关闭"拦截时同时弹出提醒"(blockReminder) 时，
+        // 把这次重复启动连带的软件提醒卡片收掉（不然首实例弹出的卡片会留在屏幕上，看起来开关无效）。
         LaunchEvent* e = (LaunchEvent*)lp;
         if (e) {
             LOGW(L"拦截重复启动：%ls (pid=%lu)", e->exe.c_str(), (unsigned long)e->pid);
-            ULONGLONG now = GetTickCount64();
-            DWORD gap = GetDupWindowMs();
-            if (g_lastBlockBalloonTick == 0 || now - g_lastBlockBalloonTick >= (ULONGLONG)gap) {
-                g_lastBlockBalloonTick = now;
-                std::wstring app = GetAppDisplayName(e->pid, e->path, e->exe);
-                std::wstring titleFmt, contentFmt;
-                GetFormats(titleFmt, contentFmt);
-                std::wstring title   = ReplaceTokens(titleFmt, app);
-                std::wstring content = ConvertEscapes(ReplaceTokens(contentFmt, app));
-                ShowBalloon(title.c_str(), content.c_str());
+            EnterCriticalSection(&g_settingsLock);
+            bool blockNotify   = g_settings.blockNotify;
+            bool blockReminder = g_settings.blockReminder;
+            LeaveCriticalSection(&g_settingsLock);
+            if (blockNotify) {
+                ULONGLONG now = GetTickCount64();
+                DWORD gap = GetDupWindowMs();
+                if (g_lastBlockBalloonTick == 0 || now - g_lastBlockBalloonTick >= (ULONGLONG)gap) {
+                    g_lastBlockBalloonTick = now;
+                    std::wstring app = GetAppDisplayName(e->pid, e->path, e->exe);
+                    std::wstring titleFmt, contentFmt;
+                    GetFormats(titleFmt, contentFmt);
+                    std::wstring title   = ReplaceTokens(titleFmt, app);
+                    std::wstring content = ConvertEscapes(ReplaceTokens(contentFmt, app));
+                    ShowBalloon(title.c_str(), content.c_str());
+                }
             }
+            if (!blockReminder)
+                DismissRemindersForApp(Lower(e->path), Lower(e->exe));
             delete e;
         }
         return 0;

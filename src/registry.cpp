@@ -108,6 +108,10 @@ void LoadSettings() {
     g_settings.blockDup          = RegGetDword(L"BlockDup", oldBlock) != 0;
     // 目标窗口覆盖：新功能，默认关闭
     g_settings.coverWindow       = RegGetDword(L"CoverWindow", 0) != 0;
+    // 提醒定位：默认开启=作者原版（跟随点击位置/窗口上沿）；旧版没有该键时按默认 1 处理
+    g_settings.reminderFollow    = RegGetDword(L"ReminderFollowClick", 1) != 0;
+    // 拦截到重复启动时是否同时弹出软件自己的提醒卡片：默认开启
+    g_settings.blockReminder     = RegGetDword(L"BlockReminder", 1) != 0;
     DWORD dw = RegGetDword(L"DupWindowMs", kDefaultDupWindowMs);
     if (dw < kDupWindowMin) dw = kDupWindowMin;
     if (dw > kDupWindowMax) dw = kDupWindowMax;

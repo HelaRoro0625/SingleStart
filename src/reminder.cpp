@@ -906,6 +906,19 @@ static void StartReminderFade(ReminderInst* r, int ms) {
     r->fadeMs = ms > 0 ? ms : kFadeMs;
 }
 
+// 关闭"拦截到重复启动时同时弹出提醒"时，把这次重复启动连带的软件提醒卡片收掉
+// （不然首实例弹出的卡片会留在屏幕上，看起来开关无效）。
+void DismissRemindersForApp(const std::wstring& exePathLower, const std::wstring& exeNameLower) {
+    for (size_t i = 0; i < g_rems.size(); ++i) {
+        ReminderInst* r = g_rems[i];
+        if (!r) continue;
+        bool match = (!exePathLower.empty() && (r->key == exePathLower || r->exePath == exePathLower)) ||
+                     (!exeNameLower.empty() && r->exeName == exeNameLower);
+        if (match && r->phase != kRemPhaseFade && r->phase != kRemPhaseCover)
+            StartReminderFade(r, kFadeMs);
+    }
+}
+
 // 进入"移动到目标窗口并覆盖"阶段
 static void StartReminderCover(ReminderInst* r, HWND target, const RECT& wr) {
     LOGD(L"提醒进入覆盖动画：%ls -> (%ld,%ld)-(%ld,%ld)", r->key.c_str(),
@@ -981,6 +994,7 @@ static void ReminderTimerTick(ReminderInst* r) {
         // （开启"覆盖目标窗口"时不在这里贴，交给下面的覆盖动画一次到位，避免动画起点错位）
         EnterCriticalSection(&g_settingsLock);
         bool cover = g_settings.coverWindow;
+        bool follow = g_settings.reminderFollow;
         LeaveCriticalSection(&g_settingsLock);
         // 覆盖动画不生效时，这条诊断能看出是没找到窗口、进程已退出，还是设置没读到
         if (now - r->lastDiag >= 1000) {
@@ -994,7 +1008,8 @@ static void ReminderTimerTick(ReminderInst* r) {
                 LogForegroundWindow();
             }
         }
-        if (hasWnd && !cover && !r->anchoredToClick && !r->anchoredToWnd) {
+        // 设置里关闭"提示框跟随点击位置"后停用动态定位，固定底部中央不动
+        if (follow && hasWnd && !cover && !r->anchoredToClick && !r->anchoredToWnd) {
             POINT a = { (wr.left + wr.right) / 2, wr.top };
             bool below = false;
             RECT rc = ComputeReminderRect(a, r->w, r->h, below);
@@ -1222,16 +1237,27 @@ void ShowReminder(DWORD pid, const std::wstring& text, const std::wstring& app,
     if (r->icon) r->iconBmp = Gdiplus::Bitmap::FromHICON(r->icon);
     r->dirty = true;
 
-    // 落点：① 用户点击位置上方；③ 兜底为屏幕底部中央（主窗口出现后交给定时器重定位）
+    // 落点：开启"提示框跟随点击位置"（默认，作者原版行为）时
+    //   ① 用户点击位置上方；③ 兜底为屏幕底部中央（主窗口出现后交给定时器贴到窗口上沿）。
+    // 关闭该开关后固定为主显示器工作区底部中央，不再跟随点击/窗口位置移动。
+    bool follow;
+    EnterCriticalSection(&g_settingsLock);
+    follow = g_settings.reminderFollow;
+    LeaveCriticalSection(&g_settingsLock);
     POINT anchor;
     bool placedBelow = false;
-    if (GetLastClickPoint(anchor, now)) {
+    if (follow && GetLastClickPoint(anchor, now)) {
         r->anchoredToClick = true; // 第①级定位
     } else {
         MONITORINFO mi;
         mi.cbSize = sizeof(mi);
         HMONITOR mon = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-        GetMonitorInfoW(mon, &mi);
+        if (!mon || !GetMonitorInfoW(mon, &mi)) {
+            mi.rcWork.left = 0;
+            mi.rcWork.top = 0;
+            mi.rcWork.right = GetSystemMetrics(SM_CXSCREEN);
+            mi.rcWork.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
         anchor.x = (mi.rcWork.left + mi.rcWork.right) / 2;
         anchor.y = mi.rcWork.bottom - OverlayH() - Sx(60);
     }

@@ -216,6 +216,8 @@ void SaveSettings() {
     bool blockNotify    = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_NOTIFY) == BST_CHECKED;
     // 覆盖开关被禁用（没开提醒）时也照读照存，重新开启提醒后不会丢
     bool coverWindow    = IsDlgButtonChecked(g_settingsPage, IDC_COVER_WINDOW) == BST_CHECKED;
+    bool reminderFollow = IsDlgButtonChecked(g_settingsPage, IDC_REMINDER_FOLLOW) == BST_CHECKED;
+    bool blockReminder  = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_REMINDER) == BST_CHECKED;
     // 运行模式：点击时已即时写入 g_settings.runMode（自绘按钮不保存勾选状态）
     DWORD runMode = g_settings.runMode;
     // 调试日志：日志级别在点击时已即时写入 g_settings.logLevel
@@ -251,6 +253,8 @@ void SaveSettings() {
     g_settings.blockDup          = blockDup;
     g_settings.blockNotify       = blockNotify;
     g_settings.coverWindow       = coverWindow;
+    g_settings.reminderFollow    = reminderFollow;
+    g_settings.blockReminder     = blockReminder;
     g_settings.dupWindowMs       = dupWindow;
     g_settings.runMode           = runMode;
     g_settings.reminderContent   = reminderContent;
@@ -268,6 +272,8 @@ void SaveSettings() {
     RegSetDword(L"BlockDup", blockDup ? 1 : 0);
     RegSetDword(L"BlockNotify", blockNotify ? 1 : 0);
     RegSetDword(L"CoverWindow", coverWindow ? 1 : 0);
+    RegSetDword(L"ReminderFollowClick", reminderFollow ? 1 : 0);
+    RegSetDword(L"BlockReminder", blockReminder ? 1 : 0);
     RegSetDword(L"DupWindowMs", dupWindow);
     RegSetDword(L"RunMode", runMode);
     RegSetString(L"ReminderContent", reminderContent.c_str());
@@ -305,6 +311,8 @@ static void RestoreDefaults(HWND hwnd) {
     g_settings.blockDup          = true;   // 拦截重复启动默认开启
     g_settings.blockNotify       = true;   // 拦截到重复启动时气泡通知默认开启
     g_settings.coverWindow       = false;  // 覆盖目标窗口是新功能，默认关闭
+    g_settings.reminderFollow    = true;   // 提醒跟随点击位置：默认开启（作者原版行为）
+    g_settings.blockReminder     = true;   // 拦截时同时弹提醒卡片默认开启
     g_settings.dupWindowMs       = kDefaultDupWindowMs;
     g_settings.runMode           = kRunModePolling; // 运行模式默认轮询
     g_settings.reminderContent   = kDefaultTitle; // 提醒内容有自己的默认值，不跟随通知标题
@@ -322,6 +330,8 @@ static void RestoreDefaults(HWND hwnd) {
     RegSetDword(L"BlockDup", 1);
     RegSetDword(L"BlockNotify", 1);
     RegSetDword(L"CoverWindow", 0);
+    RegSetDword(L"ReminderFollowClick", 1);
+    RegSetDword(L"BlockReminder", 1);
     RegSetDword(L"DupWindowMs", kDefaultDupWindowMs);
     RegSetDword(L"RunMode", kRunModePolling);
     RegSetString(L"ReminderContent", kDefaultTitle);
@@ -344,6 +354,8 @@ static void RestoreDefaults(HWND hwnd) {
     CheckDlgButton(g_settingsPage, IDC_BLOCK_DUP, BST_CHECKED); // 拦截重复启动默认开启
     CheckDlgButton(g_settingsPage, IDC_BLOCK_NOTIFY, BST_CHECKED); // 拦截到重复启动时气泡通知默认开启
     CheckDlgButton(g_settingsPage, IDC_COVER_WINDOW, BST_UNCHECKED); // 覆盖目标窗口默认关闭
+    CheckDlgButton(g_settingsPage, IDC_REMINDER_FOLLOW, BST_CHECKED); // 提醒跟随点击位置默认开启（原版行为）
+    CheckDlgButton(g_settingsPage, IDC_BLOCK_REMINDER, BST_CHECKED); // 拦截时同时弹提醒卡片默认开启
     CheckDlgButton(g_settingsPage, IDC_LOG_ENABLED, BST_UNCHECKED);  // 日志默认关闭
     InvalidateRect(GetDlgItem(g_settingsPage, IDC_RUN_MODE_POLL), NULL, TRUE);
     InvalidateRect(GetDlgItem(g_settingsPage, IDC_RUN_MODE_EVENT), NULL, TRUE);
@@ -354,6 +366,8 @@ static void RestoreDefaults(HWND hwnd) {
     EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_EDIT), TRUE);
     EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_TIMEOUT_EDIT), TRUE);
     EnableWindow(GetDlgItem(g_settingsPage, IDC_COVER_WINDOW), TRUE); // 提醒默认开启，故覆盖开关可用
+    EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_FOLLOW), TRUE); // 提醒默认开启
+    EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_REMINDER), TRUE); // 拦截与提醒默认均开启
     EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_NOTIFY), TRUE); // 拦截与气泡通知默认均开启
     EnableWindow(GetDlgItem(g_settingsPage, IDC_DUP_WINDOW_EDIT), TRUE); // 拦截默认开启，故判定时间可编辑
     EnableWindow(GetDlgItem(g_settingsPage, IDC_POLL_EDIT), TRUE); // 运行模式默认轮询，扫描间隔可编辑
@@ -545,7 +559,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // 拦截重复启动 与 拦截后气泡通知：两个独立开关（默认均开启）
         mkCtl(L"BUTTON", L"拦截重复启动", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_DUP, kPageIndent, 10);
         // 气泡通知控制下方标题/内容的可编辑性
-        mkCtl(L"BUTTON", L"拦截到重复启动时气泡通知", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_NOTIFY, kPageIndent, 10);
+        mkCtl(L"BUTTON", L"拦截到重复启动时系统通知", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_NOTIFY, kPageIndent, 10);
+        // 拦截重复启动时，除系统通知外是否也弹出软件自己的提醒卡片（与"提醒"功能相互独立，默认开启）
+        mkCtl(L"BUTTON", L"拦截到重复启动时同时弹出提醒", BS_AUTOCHECKBOX, 24, (HMENU)IDC_BLOCK_REMINDER, kPageIndent, 10);
         // 重复启动判定时间（在这个时间窗口内再次启动才算重复；仅在开启拦截时可用）
         mkCtl(L"STATIC", L"重复启动判定时间（毫秒）", 0, 20, NULL, kPageIndent, 4);
         mkCtl(L"EDIT", L"2000", ES_AUTOHSCROLL | ES_NUMBER, 26, (HMENU)IDC_DUP_WINDOW_EDIT, kPageIndent, 10);
@@ -563,6 +579,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         secLine();
         // 其他程序启动时提醒
         mkCtl(L"BUTTON", L"其他软件启动时提醒", BS_AUTOCHECKBOX, 24, (HMENU)IDC_LAUNCH_REMINDER, kPageIndent, 10);
+        // 提示框定位：作者原版跟随最近点击位置/目标窗口上沿（默认开启）；关闭后固定在屏幕底部中央
+        mkCtl(L"BUTTON", L"提示框跟随点击位置", BS_AUTOCHECKBOX, 24, (HMENU)IDC_REMINDER_FOLLOW, kPageIndent, 10);
         // 提醒内容（仅开启时可编辑）
         mkCtl(L"STATIC", L"提醒内容", 0, 20, NULL, kPageIndent, 4);
         mkCtl(L"EDIT", L"", ES_AUTOHSCROLL, 26, (HMENU)IDC_REMINDER_EDIT, kPageIndent, 4);
@@ -617,6 +635,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         CheckDlgButton(page, IDC_BLOCK_DUP, g_settings.blockDup ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(page, IDC_BLOCK_NOTIFY, g_settings.blockNotify ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(page, IDC_COVER_WINDOW, g_settings.coverWindow ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(page, IDC_REMINDER_FOLLOW, g_settings.reminderFollow ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(page, IDC_BLOCK_REMINDER, g_settings.blockReminder ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(page, IDC_LOG_ENABLED, g_settings.logEnabled ? BST_CHECKED : BST_UNCHECKED);
         SetWindowTextW(GetDlgItem(page, IDC_REMINDER_EDIT), EffectiveReminderContent().c_str());
         SetDlgItemInt(page, IDC_REMINDER_TIMEOUT_EDIT, (int)g_settings.reminderTimeoutMs, FALSE);
@@ -632,6 +652,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         EnableWindow(GetDlgItem(page, IDC_REMINDER_EDIT), remindOn);
         EnableWindow(GetDlgItem(page, IDC_REMINDER_TIMEOUT_EDIT), remindOn);
         EnableWindow(GetDlgItem(page, IDC_COVER_WINDOW), remindOn);
+        EnableWindow(GetDlgItem(page, IDC_REMINDER_FOLLOW), remindOn);
+        EnableWindow(GetDlgItem(page, IDC_BLOCK_REMINDER), g_settings.blockDup && remindOn);
         // 拦截关闭时，"拦截气泡通知"选项、判定时间及标题/内容一并禁用
         EnableWindow(GetDlgItem(page, IDC_BLOCK_NOTIFY), g_settings.blockDup);
         EnableWindow(GetDlgItem(page, IDC_DUP_WINDOW_EDIT), g_settings.blockDup);
@@ -818,7 +840,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     case WM_COMMAND:
         switch (LOWORD(wp)) {
-        // 各控件只在勾选/输入时调整相互的可用状态，真正的落盘在关闭设置窗口时进行
+        // 勾选类开关改动即时落盘并生效（不必等关闭设置窗口）；输入框仍在关闭窗口时保存
         case IDC_EXIT_BTN:
             if (g_settingsPage) SaveSettings(); // 退出软件前把未保存的改动落盘
             DestroyWindow(hwnd);
@@ -889,6 +911,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_TIMEOUT_EDIT), on);
                 // 覆盖功能依附于提醒功能：提醒关闭时置灰不可勾选（勾选状态保留）
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_COVER_WINDOW), on);
+                EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_FOLLOW), on);
+                bool dupOn = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_DUP) == BST_CHECKED;
+                EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_REMINDER), dupOn && on);
+                SaveSettings(); // 即时生效
             }
             break;
         case IDC_COVER_WINDOW:
@@ -898,6 +924,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 EnterCriticalSection(&g_settingsLock);
                 g_settings.coverWindow = on;
                 LeaveCriticalSection(&g_settingsLock);
+                SaveSettings(); // 即时落盘
                 LOGI(L"视觉引导动画已%ls", on ? L"开启" : L"关闭");
             }
             break;
@@ -909,6 +936,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_DUP_WINDOW_EDIT), dup);
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_TITLE_EDIT), dup && noti);
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_CONTENT_EDIT), dup && noti);
+                bool remOn = IsDlgButtonChecked(g_settingsPage, IDC_LAUNCH_REMINDER) == BST_CHECKED;
+                EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_REMINDER), dup && remOn);
+                SaveSettings(); // 即时生效
             }
             break;
         case IDC_BLOCK_NOTIFY:
@@ -917,7 +947,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 bool dup = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_DUP) == BST_CHECKED;
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_TITLE_EDIT), dup && on); // 与创建时的判定保持一致
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_CONTENT_EDIT), dup && on);
+                SaveSettings(); // 即时生效
             }
+            break;
+        // 其余勾选类开关：点击后立刻落盘，正在运行的提醒/拦截会立即按新设置执行
+        case IDC_STARTUP_NOTIFY:
+        case IDC_REMINDER_FOLLOW:
+        case IDC_BLOCK_REMINDER:
+            if (HIWORD(wp) == BN_CLICKED) SaveSettings();
             break;
         case IDC_WL_ADD: {
             wchar_t fname[MAX_PATH] = { 0 };

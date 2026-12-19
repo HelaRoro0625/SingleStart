@@ -30,14 +30,59 @@ static std::map<DWORD, ProcEntry> EnumProcs() {
     return out;
 }
 
-// 是否豁免（不拦截）：程序自身、explorer.exe、白名单。
-// 注意：不再豁免整个 %WINDIR% —— 系统自带应用（计算器 calc.exe、记事本 notepad.exe 等）
-// 也需要拦截，否则用户连点计算器/记事本不会被拦到。若某程序不想拦截，加入白名单即可。
+// 程序是否位于 Windows 系统目录（%WINDIR%，含 System32 / SysWOW64 等子目录）下
+static bool IsInSystemDir(const std::wstring& fullPath) {
+    if (fullPath.empty()) return false;
+    wchar_t windir[MAX_PATH];
+    UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    std::wstring dir(windir, n);
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+    if (dir.empty() || fullPath.size() <= dir.size()) return false;
+    if (_wcsnicmp(fullPath.c_str(), dir.c_str(), dir.size()) != 0) return false;
+    wchar_t next = fullPath[dir.size()];
+    return next == L'\\' || next == L'/';
+}
+
+// Windows 系统目录下属于“日常会用到的自带应用”的程序：不享受系统目录白名单，照常拦截。
+// 用户常把它们的快捷方式放在桌面/任务栏，连点时希望只保留第一个实例；
+// 其余系统目录程序（cmd、taskmgr、mmc 等与系统自身相关的）仍然白名单豁免。
+static const wchar_t* const kSysDirUserApps[] = {
+    L"notepad.exe", L"calc.exe", L"mspaint.exe", L"charmap.exe", L"snippingtool.exe",
+    L"osk.exe", L"magnify.exe", L"narrator.exe", L"write.exe", L"wordpad.exe",
+    L"mstsc.exe", L"stikynot.exe",
+};
+static bool IsSysDirUserApp(const std::wstring& key) {
+    for (const wchar_t* n : kSysDirUserApps)
+        if (key == n) return true;
+    return false;
+}
+
+// 是否 Microsoft Store / UWP 应用：进程位于 ...\WindowsApps\ 目录下
+static bool IsStoreAppPath(const std::wstring& fullPath) {
+    if (fullPath.empty()) return false;
+    return Lower(fullPath).find(L"\\windowsapps\\") != std::wstring::npos;
+}
+
+// 是否“由用户点击图标拉起”的父进程：
+//   - 桌面快捷方式 / 任务栏 / 文件管理器双击 -> explorer.exe
+//   - 部分 UWP 应用 -> ApplicationFrameHost.exe
+//   - Win11 商店应用（如计算器 CalculatorApp.exe）由 sihost.exe 激活（仅限 WindowsApps 下的进程）
+static bool IsUserLaunchParent(const std::wstring& parentLower, const std::wstring& fullPath) {
+    if (parentLower == L"explorer.exe" || parentLower == L"applicationframehost.exe") return true;
+    if (parentLower == L"sihost.exe" && IsStoreAppPath(fullPath)) return true;
+    return false;
+}
+
+// 是否豁免（不拦截）：程序自身、explorer.exe、白名单、Windows 系统目录下与系统相关的程序。
+// 系统目录里的日常自带应用（见 kSysDirUserApps）不豁免，照常拦截（桌面/任务栏快捷方式、
+// 复制到其他目录的副本都按普通程序处理）。
 // 系统后台进程不会被误杀，因为下面的监控只处理”由用户点击图标拉起”的进程。
-static bool IsExempt(const std::wstring& exeName) {
+static bool IsExempt(const std::wstring& exeName, const std::wstring& fullPath) {
     std::wstring key = Lower(exeName);
     if (key == g_ownExeLower) return true;
     if (key == L"explorer.exe") return true; // 资源管理器本体：多开文件窗口是正常需求，永不拦截
+    if (IsInSystemDir(fullPath) && !IsSysDirUserApp(key)) return true; // 系统相关程序：白名单豁免
     EnterCriticalSection(&g_settingsLock);
     bool inWl = false;
     for (auto& w : g_settings.whitelist) {
@@ -83,15 +128,14 @@ static bool QueryProcPathAndTime(DWORD pid, std::wstring& path, ULONGLONG& creat
     return ok;
 }
 
-// 目标 pid 的父进程是否为 explorer.exe / ApplicationFrameHost.exe（即“由用户点击图标拉起”）
-static bool IsUserLaunched(DWORD pid) {
+// 目标 pid 是否由“用户点击图标”拉起（父进程为 explorer / ApplicationFrameHost / 激活商店应用的 sihost）
+static bool IsUserLaunched(DWORD pid, const std::wstring& fullPath) {
     std::map<DWORD, ProcEntry> snap = EnumProcs();
     auto it = snap.find(pid);
     if (it == snap.end()) return false;
     auto pit = snap.find(it->second.parentPid);
     if (pit == snap.end()) return false;
-    std::wstring p = Lower(pit->second.exe);
-    return p == L"explorer.exe" || p == L"applicationframehost.exe";
+    return IsUserLaunchParent(Lower(pit->second.exe), fullPath);
 }
 
 // 是否还有同名实例存活（强保证“至少留一个”）。cur 为空时现抓一次快照（窗口事件模式用）。
@@ -108,27 +152,47 @@ static bool HasOtherInstance(const std::wstring& exeLower, DWORD excludePid,
     return false;
 }
 
+// 进程已存活时长（毫秒，按进程创建时间算）；取不到返回 (ULONGLONG)-1
+static ULONGLONG ProcAgeMs(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return (ULONGLONG)-1;
+    FILETIME ct = { 0, 0 }, et = { 0, 0 }, kt = { 0, 0 }, ut = { 0, 0 };
+    bool ok = GetProcessTimes(h, &ct, &et, &kt, &ut) != 0;
+    CloseHandle(h);
+    if (!ok) return (ULONGLONG)-1;
+    FILETIME nowFt;
+    GetSystemTimeAsFileTime(&nowFt);
+    ULONGLONG c = FileTimeToU64(ct);
+    ULONGLONG n = FileTimeToU64(nowFt);
+    if (n <= c) return 0;
+    return (n - c) / 10000; // 100ns -> ms
+}
+
 // 一次“用户启动了一个程序”的公共处理：发启动提醒，并判断是否重复启动。
 static void HandleNewProcess(DWORD pid, const std::wstring& exe,
                              const std::wstring& fullPath,
                              const std::map<DWORD, ProcEntry>* cur) {
     ULONGLONG now = GetTickCount64();
-    bool blockDup, blockNotify, remind;
+    bool blockDup, remind, blockReminder;
     EnterCriticalSection(&g_settingsLock);
-    blockDup    = g_settings.blockDup;
-    blockNotify = g_settings.blockNotify;
-    remind      = g_settings.launchReminder;
+    blockDup      = g_settings.blockDup;
+    remind        = g_settings.launchReminder;
+    blockReminder = g_settings.blockReminder;
     LeaveCriticalSection(&g_settingsLock);
     DWORD dupWindow = GetDupWindowMs();
     LOGD(L"检测到新进程：%ls (pid=%lu, 路径=%ls)", exe.c_str(), (unsigned long)pid,
          fullPath.empty() ? L"未知" : fullPath.c_str());
 
-    // 启动提醒：只要检测到软件被用户拉起就提醒（无论是否重复 / 是否被拦截）。
-    // 白名单在调用前已排除。
-    if (remind) {
-        LOGD(L"投递启动提醒：%ls", exe.c_str());
-        PostMessageW(g_trayWnd, WM_REMINDER, 0, (LPARAM)new LaunchEvent{ pid, fullPath, exe });
-    }
+    // 启动提醒：检测到软件被用户拉起就提醒（无论是否重复）。
+    // 被判定为重复启动并拦截时，是否还弹软件自己的提醒卡片由 blockReminder 开关决定
+    // （Windows 系统通知由 blockNotify 单独控制）。
+    bool blocked = false;
+    auto postReminder = [&]() {
+        if (remind && (!blocked || blockReminder)) {
+            LOGD(L"投递启动提醒：%ls", exe.c_str());
+            PostMessageW(g_trayWnd, WM_REMINDER, 0, (LPARAM)new LaunchEvent{ pid, fullPath, exe });
+        }
+    };
 
     // 去重键优先用全路径：不同目录下的同名程序（各自的 setup.exe / Launcher.exe）
     // 不是彼此的“第二实例”，不应互相拦截；取不到路径时退回文件名。
@@ -142,9 +206,22 @@ static void HandleNewProcess(DWORD pid, const std::wstring& exe,
         // 若原实例已退出（关闭窗口 / 崩溃 / 存根已转交），则放行本次启动，
         // 让它成为存活的实例，避免“拦截后一个都不剩”。
         if (HasOtherInstance(exeLower, pid, cur) && blockDup) {
-            // 判定为连点造成的重复启动：结束新进程（是否弹气泡由 blockNotify 另行决定）
+            // 判定为连点造成的重复启动：结束新进程（是否弹通知/提醒由 blockNotify/blockReminder 决定）
             LOGW(L"判定为重复启动：%ls (pid=%lu)，距上次 %lums", exe.c_str(),
                  (unsigned long)pid, (unsigned long)(now - last));
+            // 刚创建的进程要等它满 kKillGraceMs 再结束：初始化尚未完成就 TerminateProcess
+            // 会让资源管理器弹“Windows 无法访问指定设备、路径或文件”的系统错误框。
+            ULONGLONG age = ProcAgeMs(pid);
+            if (age == (ULONGLONG)-1 || age < kKillGraceMs) {
+                DWORD waitMs = (age == (ULONGLONG)-1) ? kKillGraceMs : (DWORD)(kKillGraceMs - age);
+                Sleep(waitMs);
+                // 等待期间原实例可能已退出：重新确认还有同名实例存活，避免把最后一个也结束掉
+                if (!HasOtherInstance(exeLower, pid, nullptr)) {
+                    g_launchTimes[key] = now;
+                    postReminder();
+                    return;
+                }
+            }
             HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
             BOOL killed = FALSE;
             if (h) {
@@ -152,9 +229,13 @@ static void HandleNewProcess(DWORD pid, const std::wstring& exe,
                 CloseHandle(h);
             }
             if (!killed) LOGW(L"结束重复进程失败：pid=%lu", (unsigned long)pid);
-            if (killed && blockNotify)
+            if (killed) {
+                blocked = true;
+                // 总是通知 UI 线程：是否弹系统通知由其中的 blockNotify 判断，
+                // 关闭"同时弹出提醒"时还要靠它收掉已有的提醒卡片
                 PostMessageW(g_trayWnd, WM_BLOCKED, 0,
                              (LPARAM)new LaunchEvent{ pid, fullPath, exe });
+            }
         } else if (last != 0) {
             LOGD(L"同名实例已不存在，放行本次启动：%ls", exe.c_str());
         }
@@ -162,6 +243,7 @@ static void HandleNewProcess(DWORD pid, const std::wstring& exe,
     } else {
         g_launchTimes[key] = now;
     }
+    postReminder();
 }
 
 // 清理过期的启动记录（保留 2 倍窗口，给“启动即退出”的存根留出识别余地）
@@ -194,7 +276,6 @@ static void RunPollingMonitor() {
         else Sleep(waitMs);
         if (GetRunMode() != kRunModePolling) return; // 切换到了窗口事件模式
 
-        ULONGLONG now = GetTickCount64();
         auto cur = EnumProcs();
         if (cur.empty()) { // 快照失败：跳过本轮且不更新基准，否则下一轮会把所有进程当成新启动
             if (snapshotFails++ % 100 == 0) LOGW(L"进程快照失败（连续 %d 次）", snapshotFails);
@@ -206,17 +287,18 @@ static void RunPollingMonitor() {
             DWORD pid = kv.first;
             const std::wstring& exe = kv.second.exe;
             if (prev.count(pid)) continue; // 非新出现的进程
-            if (IsExempt(exe)) continue;
 
             // 只处理“用户点击图标”发起的启动：
             //   - 桌面快捷方式 / 任务栏 / 文件管理器双击 -> 父进程是 explorer.exe
-            //   - 应用商店(UWP)程序（如新版计算器） -> 由 ApplicationFrameHost.exe 拉起
+            //   - 应用商店(UWP)程序 -> ApplicationFrameHost.exe，或 sihost.exe 激活的 WindowsApps 进程
             // 其余一律忽略，避免误杀浏览器等软件自己派生的同名子进程（如 msedge、claude 的多进程）。
             // 父进程直接用快照里的文件名判断（父进程长期存在，必在快照中），与 WinUI 版一致。
             auto pit = cur.find(kv.second.parentPid);
             if (pit == cur.end()) continue;
             std::wstring parentName = Lower(pit->second.exe);
-            if (parentName != L"explorer.exe" && parentName != L"applicationframehost.exe") continue;
+            if (parentName != L"explorer.exe" && parentName != L"applicationframehost.exe"
+                && parentName != L"sihost.exe")
+                continue;
 
             // 取进程全路径（在拦截之前取：读 VERSIONINFO 只依赖磁盘文件，进程死不死无影响）
             std::wstring fullPath;
@@ -229,11 +311,16 @@ static void RunPollingMonitor() {
                     CloseHandle(h);
                 }
             }
+            if (!IsUserLaunchParent(parentName, fullPath)) continue; // sihost 只认 WindowsApps 下的商店应用
 
+            if (IsExempt(exe, fullPath)) continue;
             HandleNewProcess(pid, exe, fullPath, &cur);
         }
 
-        PruneLaunchTimes(now, GetDupWindowMs());
+        // 清理必须用“处理完本批新进程之后”的时间：HandleNewProcess 记录的启动时间
+        // 晚于循环开头取的快照时间，若拿旧时间做无符号减法会下溢成极大值，
+        // 把刚写入的启动记录当场清掉，导致之后的重复启动永远识别不出来。
+        PruneLaunchTimes(GetTickCount64(), GetDupWindowMs());
         prev = cur;
     }
 }
@@ -316,12 +403,12 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     g_seenEventPids[pid] = createFt;
     LOGD(L"窗口事件发现新进程：pid=%lu %ls", (unsigned long)pid, exe.c_str());
 
-    if (IsExempt(exe)) {
+    if (IsExempt(exe, path)) {
         LOGD(L"窗口事件：%ls 在白名单/豁免列表中，忽略", exe.c_str());
         return;
     }
     // UWP 应用已由可见的框架窗口/CoreWindow 确认是用户界面，不再要求父进程是 explorer
-    if (!fromUwp && !uwpWindow && !IsUserLaunched(pid)) {
+    if (!fromUwp && !uwpWindow && !IsUserLaunched(pid, path)) {
         LOGD(L"窗口事件：%ls 非用户点击拉起（父进程不符），忽略", exe.c_str());
         return;
     }
