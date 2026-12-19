@@ -5,8 +5,9 @@
 //  1. 后台常驻，仅在托盘显示图标，无主窗口。
 //  2. 后台进程监控：发现某程序已有实例在运行、且距上次启动 <= 2 秒内再次被启动时，
 //     判定为"连点造成的重复启动"，立即结束新进程并弹托盘气泡通知。
-//  3. 白名单（列表形式，可增删）、explorer.exe、程序自身、位于 Windows 系统目录
-//     （%WINDIR%，如 System32 / SysWOW64）下的程序永不拦截，也不触发启动提醒。
+//  3. 白名单（列表形式，可增删）、explorer.exe、程序自身永不拦截，也不触发启动提醒；
+//     Windows 系统目录（%WINDIR%）下与系统自身相关的程序（cmd、taskmgr、mmc 等）
+//     同样豁免；但自带日常应用（记事本 notepad、计算器 calc、画图 mspaint 等）照常拦截。
 //  4. 通知标题/内容可自定义，支持 {app}（软件名称，取自 exe 版本信息的 FileDescription）。
 //  5. 托盘图标：左键单击打开设置；右键菜单可打开设置 / 退出。
 //  6. 开机自启、启动时通知、其他程序启动时提醒、重复启动拦截开关、进程扫描间隔、白名单等设置保存在 HKCU 注册表。
@@ -3276,14 +3277,45 @@ static bool IsInSystemDir(const std::wstring& fullPath) {
     return next == L'\\' || next == L'/';
 }
 
-// 是否豁免（不拦截）：程序自身、explorer.exe、白名单、Windows 系统目录下的程序。
-// 系统目录里的程序（charmap、cmd、regedit 等）一律豁免，避免误拦系统工具。
+// Windows 系统目录下属于“日常会用到的自带应用”的程序：不享受系统目录白名单，照常拦截。
+// 用户常把它们的快捷方式放在桌面/任务栏，连点时希望只保留第一个实例；
+// 其余系统目录程序（cmd、taskmgr、mmc 等与系统自身相关的）仍然白名单豁免。
+static const wchar_t* const kSysDirUserApps[] = {
+    L"notepad.exe", L"calc.exe", L"mspaint.exe", L"charmap.exe", L"snippingtool.exe",
+    L"osk.exe", L"magnify.exe", L"narrator.exe", L"write.exe", L"wordpad.exe",
+    L"mstsc.exe", L"stikynot.exe",
+};
+static bool IsSysDirUserApp(const std::wstring& key) {
+    for (const wchar_t* n : kSysDirUserApps)
+        if (key == n) return true;
+    return false;
+}
+
+// 是否 Microsoft Store / UWP 应用：进程位于 ...\WindowsApps\ 目录下
+static bool IsStoreAppPath(const std::wstring& fullPath) {
+    if (fullPath.empty()) return false;
+    return Lower(fullPath).find(L"\\windowsapps\\") != std::wstring::npos;
+}
+
+// 是否“由用户点击图标拉起”的父进程：
+//   - 桌面快捷方式 / 任务栏 / 文件管理器双击 -> explorer.exe
+//   - 部分 UWP 应用 -> ApplicationFrameHost.exe
+//   - Win11 商店应用（如计算器 CalculatorApp.exe）由 sihost.exe 激活（仅限 WindowsApps 下的进程）
+static bool IsUserLaunchParent(const std::wstring& parentLower, const std::wstring& fullPath) {
+    if (parentLower == L"explorer.exe" || parentLower == L"applicationframehost.exe") return true;
+    if (parentLower == L"sihost.exe" && IsStoreAppPath(fullPath)) return true;
+    return false;
+}
+
+// 是否豁免（不拦截）：程序自身、explorer.exe、白名单、Windows 系统目录下与系统相关的程序。
+// 系统目录里的日常自带应用（见 kSysDirUserApps）不豁免，照常拦截（桌面/任务栏快捷方式、
+// 复制到其他目录的副本都按普通程序处理）。
 // 系统后台进程不会被误杀，因为下面的监控只处理”由用户点击图标拉起”的进程。
 static bool IsExempt(const std::wstring& exeName, const std::wstring& fullPath) {
     std::wstring key = Lower(exeName);
     if (key == g_ownExeLower) return true;
     if (key == L"explorer.exe") return true; // 资源管理器本体：多开文件窗口是正常需求，永不拦截
-    if (IsInSystemDir(fullPath)) return true; // Windows 系统目录下的程序：白名单豁免
+    if (IsInSystemDir(fullPath) && !IsSysDirUserApp(key)) return true; // 系统相关程序：白名单豁免
     EnterCriticalSection(&g_settingsLock);
     bool inWl = false;
     for (auto& w : g_settings.whitelist) {
@@ -3336,15 +3368,14 @@ static bool QueryProcPathAndTime(DWORD pid, std::wstring& path, ULONGLONG& creat
     return ok;
 }
 
-// 目标 pid 的父进程是否为 explorer.exe / ApplicationFrameHost.exe（即“由用户点击图标拉起”）
-static bool IsUserLaunched(DWORD pid) {
+// 目标 pid 是否由“用户点击图标”拉起（父进程为 explorer / ApplicationFrameHost / 激活商店应用的 sihost）
+static bool IsUserLaunched(DWORD pid, const std::wstring& fullPath) {
     std::map<DWORD, ProcEntry> snap = EnumProcs();
     auto it = snap.find(pid);
     if (it == snap.end()) return false;
     auto pit = snap.find(it->second.parentPid);
     if (pit == snap.end()) return false;
-    std::wstring p = Lower(pit->second.exe);
-    return p == L"explorer.exe" || p == L"applicationframehost.exe";
+    return IsUserLaunchParent(Lower(pit->second.exe), fullPath);
 }
 
 // 是否还有同名实例存活（强保证“至少留一个”）。cur 为空时现抓一次快照（窗口事件模式用）。
@@ -3474,13 +3505,15 @@ static void RunPollingMonitor() {
 
             // 只处理“用户点击图标”发起的启动：
             //   - 桌面快捷方式 / 任务栏 / 文件管理器双击 -> 父进程是 explorer.exe
-            //   - 应用商店(UWP)程序（如新版计算器） -> 由 ApplicationFrameHost.exe 拉起
+            //   - 应用商店(UWP)程序 -> ApplicationFrameHost.exe，或 sihost.exe 激活的 WindowsApps 进程
             // 其余一律忽略，避免误杀浏览器等软件自己派生的同名子进程（如 msedge、claude 的多进程）。
             // 父进程直接用快照里的文件名判断（父进程长期存在，必在快照中），与 WinUI 版一致。
             auto pit = cur.find(kv.second.parentPid);
             if (pit == cur.end()) continue;
             std::wstring parentName = Lower(pit->second.exe);
-            if (parentName != L"explorer.exe" && parentName != L"applicationframehost.exe") continue;
+            if (parentName != L"explorer.exe" && parentName != L"applicationframehost.exe"
+                && parentName != L"sihost.exe")
+                continue;
 
             // 取进程全路径（在拦截之前取：读 VERSIONINFO 只依赖磁盘文件，进程死不死无影响）
             std::wstring fullPath;
@@ -3493,6 +3526,7 @@ static void RunPollingMonitor() {
                     CloseHandle(h);
                 }
             }
+            if (!IsUserLaunchParent(parentName, fullPath)) continue; // sihost 只认 WindowsApps 下的商店应用
 
             if (IsExempt(exe, fullPath)) continue;
             HandleNewProcess(pid, exe, fullPath, &cur);
@@ -3580,7 +3614,7 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
 
     if (IsExempt(exe, path)) return;
     // UWP 应用已由可见的框架窗口/CoreWindow 确认是用户界面，不再要求父进程是 explorer
-    if (!fromUwp && !uwpWindow && !IsUserLaunched(pid)) return;
+    if (!fromUwp && !uwpWindow && !IsUserLaunched(pid, path)) return;
 
     HandleNewProcess(pid, exe, path, NULL);
     PruneLaunchTimes(GetTickCount64(), GetDupWindowMs());
