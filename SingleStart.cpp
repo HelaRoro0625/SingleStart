@@ -1670,7 +1670,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     case WM_COMMAND:
         switch (LOWORD(wp)) {
-        // 各控件只在勾选/输入时调整相互的可用状态，真正的落盘在关闭设置窗口时进行
+        // 勾选类开关改动即时落盘并生效（不必等关闭设置窗口）；输入框仍在关闭窗口时保存
         case IDC_EXIT_BTN:
             if (g_settingsPage) SaveSettings(); // 退出软件前把未保存的改动落盘
             DestroyWindow(hwnd);
@@ -1707,6 +1707,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_REMINDER_FOLLOW), on);
                 bool dupOn = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_DUP) == BST_CHECKED;
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_REMINDER), dupOn && on);
+                SaveSettings(); // 即时生效
             }
             break;
         case IDC_BLOCK_DUP: // 关闭拦截时，拦截气泡通知选项及其文案一并禁用
@@ -1719,6 +1720,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_CONTENT_EDIT), dup && noti);
                 bool remOn = IsDlgButtonChecked(g_settingsPage, IDC_LAUNCH_REMINDER) == BST_CHECKED;
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_BLOCK_REMINDER), dup && remOn);
+                SaveSettings(); // 即时生效
             }
             break;
         case IDC_BLOCK_NOTIFY:
@@ -1727,7 +1729,15 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 bool dup = IsDlgButtonChecked(g_settingsPage, IDC_BLOCK_DUP) == BST_CHECKED;
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_TITLE_EDIT), dup && on); // 与创建时的判定保持一致
                 EnableWindow(GetDlgItem(g_settingsPage, IDC_CONTENT_EDIT), dup && on);
+                SaveSettings(); // 即时生效
             }
+            break;
+        // 其余勾选类开关：点击后立刻落盘，正在运行的提醒/拦截会立即按新设置执行
+        case IDC_STARTUP_NOTIFY:
+        case IDC_COVER_WINDOW:
+        case IDC_REMINDER_FOLLOW:
+        case IDC_BLOCK_REMINDER:
+            if (HIWORD(wp) == BN_CLICKED) SaveSettings();
             break;
         case IDC_WL_ADD: {
             wchar_t fname[MAX_PATH] = { 0 };
@@ -3243,18 +3253,38 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 拦截到重复启动：第一次拦下就立刻弹气泡（原来要等连点结束、防抖 700ms 才弹，
         // 通知会迟到，且显示的是最后一次点击的软件名）。
         // 同一波连点（落在判定时间窗口内）只弹一条，避免连点刷屏。
+        // 是否弹系统气泡由 blockNotify 决定；关闭"拦截时同时弹出提醒"(blockReminder) 时，
+        // 把这次重复启动连带的软件提醒卡片收掉（不然首实例弹出的卡片会留在屏幕上，看起来开关无效）。
         LaunchEvent* e = (LaunchEvent*)lp;
         if (e) {
-            ULONGLONG now = GetTickCount64();
-            DWORD gap = GetDupWindowMs();
-            if (g_lastBlockBalloonTick == 0 || now - g_lastBlockBalloonTick >= (ULONGLONG)gap) {
-                g_lastBlockBalloonTick = now;
-                std::wstring app = GetAppDisplayName(e->pid, e->path, e->exe);
-                std::wstring titleFmt, contentFmt;
-                GetFormats(titleFmt, contentFmt);
-                std::wstring title   = ReplaceTokens(titleFmt, app);
-                std::wstring content = ConvertEscapes(ReplaceTokens(contentFmt, app));
-                ShowBalloon(title.c_str(), content.c_str());
+            EnterCriticalSection(&g_settingsLock);
+            bool blockNotify   = g_settings.blockNotify;
+            bool blockReminder = g_settings.blockReminder;
+            LeaveCriticalSection(&g_settingsLock);
+            if (blockNotify) {
+                ULONGLONG now = GetTickCount64();
+                DWORD gap = GetDupWindowMs();
+                if (g_lastBlockBalloonTick == 0 || now - g_lastBlockBalloonTick >= (ULONGLONG)gap) {
+                    g_lastBlockBalloonTick = now;
+                    std::wstring app = GetAppDisplayName(e->pid, e->path, e->exe);
+                    std::wstring titleFmt, contentFmt;
+                    GetFormats(titleFmt, contentFmt);
+                    std::wstring title   = ReplaceTokens(titleFmt, app);
+                    std::wstring content = ConvertEscapes(ReplaceTokens(contentFmt, app));
+                    ShowBalloon(title.c_str(), content.c_str());
+                }
+            }
+            if (!blockReminder) {
+                std::wstring pkey = Lower(e->path);
+                std::wstring ekey = Lower(e->exe);
+                for (size_t i = 0; i < g_rems.size(); ++i) {
+                    ReminderInst* r = g_rems[i];
+                    if (!r) continue;
+                    bool match = (!pkey.empty() && (r->key == pkey || r->exePath == pkey)) ||
+                                 (!ekey.empty() && r->exeName == ekey);
+                    if (match && r->phase != kRemPhaseFade && r->phase != kRemPhaseCover)
+                        StartReminderFade(r, kFadeMs);
+                }
             }
             delete e;
         }
@@ -3475,10 +3505,9 @@ static void HandleNewProcess(DWORD pid, const std::wstring& exe,
                              const std::wstring& fullPath,
                              const std::map<DWORD, ProcEntry>* cur) {
     ULONGLONG now = GetTickCount64();
-    bool blockDup, blockNotify, remind, blockReminder;
+    bool blockDup, remind, blockReminder;
     EnterCriticalSection(&g_settingsLock);
     blockDup      = g_settings.blockDup;
-    blockNotify   = g_settings.blockNotify;
     remind        = g_settings.launchReminder;
     blockReminder = g_settings.blockReminder;
     LeaveCriticalSection(&g_settingsLock);
@@ -3525,10 +3554,13 @@ static void HandleNewProcess(DWORD pid, const std::wstring& exe,
                 killed = TerminateProcess(h, 1);
                 CloseHandle(h);
             }
-            if (killed) blocked = true;
-            if (killed && blockNotify)
+            if (killed) {
+                blocked = true;
+                // 总是通知 UI 线程：气泡是否弹由其中的 blockNotify 判断，
+                // 关闭"同时弹出提醒"时还要靠它收掉已有的提醒卡片
                 PostMessageW(g_trayWnd, WM_BLOCKED, 0,
                              (LPARAM)new LaunchEvent{ pid, fullPath, exe });
+            }
         }
         g_launchTimes[key] = now; // 刷新时间，判定窗口内连续第 3 次点击也能拦住
     } else {
