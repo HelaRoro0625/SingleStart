@@ -13,7 +13,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 static LRESULT CALLBACK PageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 static void LayoutPage(HWND host);
 static void SubclassWhitelistList(HWND wlList);
+static void SubclassContentEdit(HWND edit);
 static void ApplyScroll(HWND hwnd);
+static bool HandleChildWheel(HWND child, WPARAM wp);
 static void EnableTouchPan(HWND child);
 
 // ---------------------------------------------------------------- 触屏滑动
@@ -124,6 +126,9 @@ static LRESULT CALLBACK WhitelistSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LP
     case WM_LBUTTONDOWN:
         SetFocus(hwnd); // 让随后的滚轮消息发到列表
         break;
+    case WM_MOUSEWHEEL: // 还能滚就交给列表原生处理；到顶/到底则把滚轮转给整页
+        if (HandleChildWheel(hwnd, wp)) return 0;
+        break;
     case WM_RBUTTONDOWN: { // 右键 / 触控长按注入的右键：命中即删
         POINT pt;
         pt.x = (short)LOWORD(lp);
@@ -170,6 +175,34 @@ static LRESULT CALLBACK WhitelistSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LP
 static void SubclassWhitelistList(HWND wlList) {
     if (!wlList) return;
     g_origWlProc = (WNDPROC)SetWindowLongPtrW(wlList, GWLP_WNDPROC, (LONG_PTR)WhitelistSubclassProc);
+}
+
+// 通知内容编辑框的子类：滚轮在顶/底时转给整页（焦点在编辑框上时 WM_MOUSEWHEEL 直接发到这里）
+static WNDPROC g_origContentProc = NULL;
+
+static LRESULT CALLBACK ContentEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_MOUSEWHEEL:
+        if (HandleChildWheel(hwnd, wp)) return 0;
+        break;
+    case WM_NCDESTROY: {
+        // 同白名单列表子类：先留一份原过程再恢复，收尾的 WM_NCDESTROY 要交回原过程
+        WNDPROC orig = g_origContentProc;
+        g_origContentProc = NULL;
+        if (orig) {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+            return CallWindowProcW(orig, hwnd, msg, wp, lp);
+        }
+        break;
+    }
+    }
+    if (!g_origContentProc) return DefWindowProcW(hwnd, msg, wp, lp);
+    return CallWindowProcW(g_origContentProc, hwnd, msg, wp, lp);
+}
+
+static void SubclassContentEdit(HWND edit) {
+    if (!edit) return;
+    g_origContentProc = (WNDPROC)SetWindowLongPtrW(edit, GWLP_WNDPROC, (LONG_PTR)ContentEditSubclassProc);
 }
 
 // ---------------------------------------------------------------- 保存 / 还原
@@ -394,6 +427,52 @@ static void ApplyScroll(HWND hwnd) {
         if (w < 1) w = 1;
         SetWindowPos(g_settingsPage, NULL, 0, -g_scrollPos, w, g_contentHeight, SWP_NOZORDER);
     }
+}
+
+// 子控件的滚动状态（EDIT / LISTBOX 都靠标准垂直滚动条，单位分别是显示行 / 项）：
+// nPos 为当前位置，maxPos 为最大可滚位置（nMax - nPage + 1，和 ApplyScroll 的公式一致）。
+struct CtlScrollState {
+    bool valid   = false;
+    int  pos     = 0;
+    int  maxPos  = 0;
+    bool canUp   = false;
+    bool canDown = false;
+};
+
+static CtlScrollState GetCtlScrollState(HWND ctl) {
+    CtlScrollState st;
+    if (!ctl) return st;
+    SCROLLINFO si;
+    ZeroMemory(&si, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    if (!GetScrollInfo(ctl, SB_VERT, &si)) return st;
+    st.valid = true;
+    st.pos = si.nPos;
+    int maxPos = si.nMax - (int)si.nPage + 1;
+    if (maxPos < 0) maxPos = 0;
+    st.maxPos = maxPos;
+    st.canUp = si.nPos > si.nMin;
+    st.canDown = si.nPos < maxPos;
+    return st;
+}
+
+// 按滚轮增量滚动整页（与 WM_MOUSEWHEEL 里的整页滚动同一规则）
+static void WheelScrollPage(HWND settingsWnd, int delta) {
+    if (!settingsWnd) return;
+    g_scrollPos -= delta / WHEEL_DELTA * Sx(30);
+    ApplyScroll(settingsWnd);
+}
+
+// 可滚子控件的滚轮判定：还能往该方向滚就返回 false 交给控件原生处理；
+// 已经到顶/到底（或内容不足一屏）则把这次滚轮转给整页，返回 true 表示已处理。
+static bool HandleChildWheel(HWND child, WPARAM wp) {
+    int delta = GET_WHEEL_DELTA_WPARAM(wp);
+    if (delta == 0) return true;
+    CtlScrollState st = GetCtlScrollState(child);
+    if (st.valid && (delta > 0 ? st.canUp : st.canDown)) return false;
+    WheelScrollPage(g_settingsWnd, delta);
+    return true;
 }
 
 // 按登记表把页面控件从上到下摆一遍（分组内选项按 indent 缩进）
@@ -623,6 +702,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         SetWindowTextW(GetDlgItem(page, IDC_TITLE_EDIT), g_settings.titleFormat.c_str());
         SetWindowTextW(GetDlgItem(page, IDC_CONTENT_EDIT), g_settings.contentFormat.c_str());
         SubclassWhitelistList(GetDlgItem(page, IDC_WL_LIST)); // 先子类再填充，确保删除按钮命中
+        SubclassContentEdit(GetDlgItem(page, IDC_CONTENT_EDIT)); // 滚轮到顶/到底时转给整页
         for (auto& w : g_settings.whitelist)
             SendMessageW(GetDlgItem(page, IDC_WL_LIST), LB_ADDSTRING, 0, (LPARAM)w.c_str());
         SetDlgItemInt(page, IDC_POLL_EDIT, (int)g_settings.pollIntervalMs, FALSE);
@@ -703,21 +783,18 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
 
     case WM_MOUSEWHEEL: {
-        // 光标悬停在白名单列表上时，滚轮只滚动列表，不触发整页滚动
+        // 光标下是白名单列表 / 通知内容框时交给控件自己判断：还能滚就滚控件，
+        // 到顶/到底则由子类把这次滚轮转给整页（焦点在控件上时消息直接进子类，不经过这里）
         POINT pt;
         GetCursorPos(&pt); // 用实时光标位置，避免 GetMessagePos 的 16 位坐标在多屏/高分下溢出
+        HWND hit = WindowFromPoint(pt);
         HWND wlList = g_settingsPage ? GetDlgItem(g_settingsPage, IDC_WL_LIST) : NULL;
-        if (wlList) {
-            RECT rc;
-            GetWindowRect(wlList, &rc);
-            if (PtInRect(&rc, pt)) {
-                SendMessageW(wlList, WM_MOUSEWHEEL, wp, lp);
-                return 0;
-            }
+        HWND contentEdit = g_settingsPage ? GetDlgItem(g_settingsPage, IDC_CONTENT_EDIT) : NULL;
+        if (hit && (hit == wlList || hit == contentEdit)) {
+            SendMessageW(hit, WM_MOUSEWHEEL, wp, lp);
+            return 0;
         }
-        int delta = GET_WHEEL_DELTA_WPARAM(wp);
-        g_scrollPos -= delta / WHEEL_DELTA * Sx(30);
-        ApplyScroll(hwnd);
+        WheelScrollPage(hwnd, GET_WHEEL_DELTA_WPARAM(wp));
         return 0;
     }
 
